@@ -78,7 +78,7 @@ const FUSION_CARDS: CardDef[] = [
     tone: 'orange',
     excludeNotSent: true,
     showAmounts: true,
-    hint: 'Oracle Fusion INTINV-007. Same rules as Page 1: universe = done exports ∪ PMIS scheduler queue (MOS AF, Current≠Destination, Fusion PO). Not Sent = full scheduler queue (never exported or destination changed). Rp = transfer qty × price (sent) or needy-line PO value (Not Sent).',
+    hint: 'Oracle Fusion INTINV-007. Same rules as Page 1: universe = done exports ∪ Filter A queue. Not Sent = pass Filter A+B (ready to send). Waiting Site Transfer Eligibility = Filter A but fail Filter B. Rp = transfer qty × price (sent) or needy-line PO value (queue statuses).',
   },
   {
     key: 'patpGi',
@@ -107,6 +107,8 @@ const FUSION_CARDS: CardDef[] = [
 ]
 
 const NOT_SENT_LABELS = new Set(['Not Sent'])
+/** Site Transfer queue statuses excluded from big number / sent amount. */
+const ST_QUEUE_LABELS = new Set(['Not Sent', 'Waiting Site Transfer Eligibility'])
 const BACKFILL_LABEL = 'Backfill (no ACK expected)'
 /** Accept old snapshot label "Backfill" until refresh. */
 const isBackfillStatus = (label: string) => label === BACKFILL_LABEL || label === 'Backfill'
@@ -288,7 +290,9 @@ function Section({
           const isAckCard = c.key === 'netgearMpsApprovedAck'
           const showRp = Boolean(c.showAmounts) && !missing
           const notSentAmount = statuses
-            .filter((s) => NOT_SENT_LABELS.has(s.label))
+            .filter((s) =>
+              c.key === 'siteTransfer' ? ST_QUEUE_LABELS.has(s.label) : NOT_SENT_LABELS.has(s.label),
+            )
             .reduce((sum, s) => sum + (s.amount ?? 0), 0)
           const ofAmount = a.amount
           const sentAmount =

@@ -21,6 +21,7 @@ function shortStatusLabel(label: string): string {
   if (/^Anomaly: (?:MOS|GREEN) without MPS export$/.test(label)) return 'Anomaly · No MPS export'
   if (label.startsWith('Anomaly: ')) return `Anomaly · ${label.slice('Anomaly: '.length)}`
   if (label === 'Backfill (no ACK expected)') return 'Backfill · no ACK expected'
+  if (label === 'Waiting Site Transfer Eligibility') return 'Waiting ST Eligibility'
   if (label.startsWith('Approved with Punchlist - ')) return `Punchlist · ${label.slice('Approved with Punchlist - '.length)}`
   const prefixes = [
     'Acceptance Fully Approved - ',

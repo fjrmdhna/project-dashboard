@@ -21,6 +21,7 @@ import { spawn, execSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { collectSiteTransferRows } from './lib/collect-site-transfer.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 function loadEnvFile(file) {
@@ -121,6 +122,17 @@ const DT = (e) => BUCKET_DAYS > 0
 // ACK dari tabel ack terbaru; GATE_FILTERED tidak dihitung terkirim.
 // Rp PATP = Current Realisation per (acceptance terbaru, system key): qty x net_price IDR line ber-PO.
 const NUM_RE = "'^-{0,1}[0-9]+([.][0-9]+){0,1}$'"
+/** Status id mapping yang diabaikan saat agregat Fusion GR (selaras Filter B PMIS). */
+const ST_DEAD = '12,13,14,15,16,17,31'
+const ST_LINE_KEY = `COALESCE(mm.line_subline_normalized, ltrim(REGEXP_REPLACE(mm.line_subline, '[.]0$', ''), '0'))`
+const ST_MOVE_QTY = `CASE
+  WHEN NULLIF(BTRIM(COALESCE(mm.service_number, '')), '') IS NOT NULL
+    OR (NULLIF(BTRIM(COALESCE(mm.posubserviceline, '')), '') IS NOT NULL AND BTRIM(COALESCE(mm.posubserviceline, '')) <> '0')
+  THEN CASE WHEN mm.quantity_in_unit_of_entry ~ ${NUM_RE} THEN mm.quantity_in_unit_of_entry::numeric END
+  ELSE mm.qty
+END`
+const ST_PROJECT_OF = (expr) =>
+  `array_to_string((string_to_array(regexp_replace(btrim(${expr}), '^Bulk\\.', '', 'i'), '.'))[1:4], '.')`
 
 // Status ACK funnel dari agregat hash-join (bukan lateral per system key).
 const FUNNEL_STATUS = `case when g.lines is null then 'Not Sent' when g.err > 0 then 'ACK Error'
@@ -636,9 +648,8 @@ const Q = {
     union all
     select * from res_mat`,
 
-  // Site Transfer (INTINV-007): universe = done export ∪ antrian scheduler PMIS
-  // (findMosReadyUnexportedKeys: Current≠Destination, MOS AF, Fusion PO, bukan migrasi AUC).
-  // Not Sent = antrian penuh (belum export ATAU dest berubah); Sent/ACK = export & tidak di antrian.
+  // Site Transfer fallback (DBX / no temp-table runner): Filter A only — all queue = Not Sent.
+  // PG path uses scripts/lib/collect-site-transfer.mjs (Filter A+B via temp tables).
   siteTransfer: `with ${MIG_SK_CTE}
     fusion_line as materialized (
       select distinct tp.po_number po, tp.line_subline li
@@ -670,7 +681,6 @@ const Q = {
     moving_mos as materialized (
       select m.* from moving m join mos on mos.sk = m.sk
     ),
-    -- Eligibility (PMIS): semua baris non-ERROR, termasuk GATE_FILTERED.
     sent_elig as materialized (
       select nullif(trim(i.mps_id),'') mps_id,
         nullif(trim(i.transaction_reference_oracle),'') xref,
@@ -680,7 +690,6 @@ const Q = {
       from oracle_fusion_intinv_007_interface i
       where i.record_status is null or i.record_status <> 'ERROR'
     ),
-    -- Card Sent/ACK: baris export nyata (bukan GATE_FILTERED).
     sent007 as materialized (
       select i.id, nullif(trim(i.mps_id),'') mps_id,
         nullif(trim(i.transaction_reference_oracle),'') xref,
@@ -721,7 +730,6 @@ const Q = {
         )
       )
     ),
-    -- Antrian scheduler PMIS (findMosReadyUnexportedKeys, tanpa limit/rotasi).
     waiting_sk as materialized (
       select n.sk, max(n.vc) vc from needy n group by n.sk
     ),
@@ -735,7 +743,6 @@ const Q = {
       select distinct xref from sent007
       where xref is not null and xref in (select sk from moving)
     ),
-    -- Sent card = sudah export & tidak lagi di antrian (hindari dobel hitung).
     done_sk as materialized (
       select s.sk from sent_sk s
       where s.sk not in (select sk from waiting_sk)
@@ -1376,10 +1383,36 @@ async function makePgRunner() {
   })
   return {
     parallel: true,
+    /** Temp-table collectors (Site Transfer A+B) need a writable session. */
+    supportsTemp: true,
     /** Satu connect dulu — DB mati gagal 1× timeout, bukan N query × timeout. */
     async ping() {
       const client = await pool.connect()
       client.release()
+    },
+    /**
+     * Dedicated client for multi-step collectors (temp tables). Not read-only.
+     * @param {(client: import('pg').PoolClient) => Promise<T>} fn
+     * @param {{ timeoutMs?: number }} [opts]
+     * @template T
+     */
+    async withClient(fn, opts = {}) {
+      const timeoutMs = Math.max(1, Number(opts.timeoutMs) || QUERY_TIMEOUT_MS)
+      const client = await pool.connect()
+      const onErr = (err) => {
+        if (VERBOSE) console.error('[sanitation] client error:', err.message)
+      }
+      client.on('error', onErr)
+      try {
+        await client.query(`set statement_timeout = ${timeoutMs}`)
+        await client.query('set lock_timeout = 2000')
+        await client.query("set work_mem = '256MB'")
+        await client.query('set jit = off')
+        return await fn(client)
+      } finally {
+        client.removeListener('error', onErr)
+        client.release()
+      }
     },
     /** @param {string} sql @param {{ timeoutMs?: number }} [opts] */
     async rows(sql, opts = {}) {
@@ -1611,13 +1644,34 @@ async function main() {
         if (VERBOSE) console.error(`[sanitation] ${name}: skip (DBX)`)
         continue
       }
-      const sql = withScope(rawSql)
-      assertReadOnly(sql)
       const timeoutMs = HEAVY.has(name) ? HEAVY_TIMEOUT_MS : QUERY_TIMEOUT_MS
       const job = async () => {
         const t = Date.now()
         try {
-          raw[name] = await runner.rows(sql, { timeoutMs })
+          if (name === 'siteTransfer' && runner.supportsTemp && typeof runner.withClient === 'function') {
+            // Filter A+B via temp tables (CTE tunggal terlalu lambat).
+            const scopePoSql = `select distinct po_number po from transaction_po
+              where sync_source in ('sap-fusion','fusion') and po_number is not null${SCOPE_LIMIT}`
+            raw[name] = await runner.withClient(
+              (client) => collectSiteTransferRows(client, {
+                migSkCte: MIG_SK_CTE,
+                scopePoSql,
+                numRe: NUM_RE,
+                deadStatus: ST_DEAD,
+                lineKey: ST_LINE_KEY,
+                moveQty: ST_MOVE_QTY,
+                projectOf: ST_PROJECT_OF,
+                dt: DT,
+                inPo: IN_PO,
+                log: VERBOSE ? (msg) => console.error(`[sanitation] ${msg}`) : undefined,
+              }),
+              { timeoutMs },
+            )
+          } else {
+            const sql = withScope(rawSql)
+            assertReadOnly(sql)
+            raw[name] = await runner.rows(sql, { timeoutMs })
+          }
           timings[name] = Date.now() - t
           if (VERBOSE) console.error(`[sanitation] ${name}: ${process.env.SANITATION_COUNT ? JSON.stringify(raw[name]) : raw[name].length + ' baris'}, ${timings[name]} ms`)
         } catch (e) {
