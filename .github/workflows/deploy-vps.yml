@@ -65,11 +65,17 @@ jobs:
         run: |
           set -euo pipefail
           port="${VPS_PORT:-22}"
+          echo "Deploying SHA ${DEPLOY_SHA} to ${VPS_USER}@${VPS_HOST}:${port}"
           ssh \
             -i "$HOME/.ssh/deploy_key" \
             -p "$port" \
             -o BatchMode=yes \
             -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            -o ConnectTimeout=20 \
+            -o ServerAliveInterval=15 \
+            -o ServerAliveCountMax=3 \
             "$VPS_USER@$VPS_HOST" \
             sudo /usr/local/sbin/deploy-project-dashboard "$DEPLOY_SHA"
 

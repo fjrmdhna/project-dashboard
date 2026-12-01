@@ -57,8 +57,18 @@ else
     }
     TARGET="$DEPLOY_SHA"
   fi
-  git -C "$APP_DIR" checkout -B "$BRANCH" "$TARGET"
+  # Immutable deploy: always match TARGET exactly. Local edits on the VPS
+  # (e.g. hotfix experiments) must not block CI checkout.
+  echo "==> Checking out ${TARGET} (force; discard local tracked changes)"
+  git -C "$APP_DIR" checkout -f -B "$BRANCH" "$TARGET"
   git -C "$APP_DIR" reset --hard "$TARGET"
+  # Drop untracked junk; keep runtime secrets/config outside git.
+  git -C "$APP_DIR" clean -fd \
+    --exclude=.env \
+    --exclude=.sanitation.env \
+    --exclude='.env.*' \
+    --exclude='*.local'
+  echo "==> Now at $(git -C "$APP_DIR" rev-parse --short HEAD)"
 fi
 
 cd "$APP_DIR"
