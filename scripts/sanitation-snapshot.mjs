@@ -6,8 +6,9 @@
  * ke tabel Supabase VPS `sanitation_report_snapshots`. Filter vendor dilakukan di browser.
  *
  * Sumber koneksi PMIS (pilih salah satu):
- *   - PMIS_DATABASE_URL  -> driver `pg` (VPS, lewat VPN)
- *   - (default)          -> DBX MCP lokal (dbx-mcp.exe, koneksi "PMIS Prod") untuk laptop
+ *   - PMIS_DATABASE_URL  -> driver `pg` (VPS / laptop via VPN)
+ *   - ../db_credential.txt (postgresql://...) bila env kosong — auto di-load ke PMIS_DATABASE_URL
+ *   - (fallback)         -> DBX MCP lokal (dbx-mcp.exe, koneksi "PMIS Prod") — lebih lambat, hindari untuk full run
  *
  * Opsi:
  *   --dry-run         cetak ringkasan JSON, tidak menulis ke Supabase
@@ -35,6 +36,32 @@ loadEnvFile(join(ROOT, '.env.local'))
 loadEnvFile(join(ROOT, '.sanitation.env'))
 loadEnvFile('/opt/project-dashboard/.sanitation.env')
 loadEnvFile('/opt/project-dashboard/.env')
+
+/** Prefer PMIS_DATABASE_URL; else sibling ../db_credential.txt (same as export scripts / trigger ps1). */
+function resolvePmisDatabaseUrl() {
+  if (process.env.PMIS_DATABASE_URL) return process.env.PMIS_DATABASE_URL
+  const credPath = join(ROOT, '..', 'db_credential.txt')
+  if (!existsSync(credPath)) return ''
+  const line = readFileSync(credPath, 'utf8')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l && !l.startsWith('#') && /^postgres(ql)?:\/\//.test(l))
+  if (!line) return ''
+  const schemeSep = line.indexOf('://')
+  const scheme = line.slice(0, schemeSep)
+  const rest = line.slice(schemeSep + 3)
+  const at = rest.lastIndexOf('@')
+  if (at < 0) return ''
+  const userInfo = rest.slice(0, at)
+  const hostPart = rest.slice(at + 1)
+  const colon = userInfo.indexOf(':')
+  if (colon < 0) return ''
+  return `${scheme}://${encodeURIComponent(userInfo.slice(0, colon))}:${encodeURIComponent(userInfo.slice(colon + 1))}@${hostPart}`
+}
+if (!process.env.PMIS_DATABASE_URL) {
+  const fromFile = resolvePmisDatabaseUrl()
+  if (fromFile) process.env.PMIS_DATABASE_URL = fromFile
+}
 
 const DRY = process.argv.includes('--dry-run')
 // Selalu log progress per query (DBX sekuensial bisa >10 mnt; tanpa log terlihat hang).
@@ -790,6 +817,24 @@ const Q = {
       left join po_price pp on pp.po = l.po and pp.li = l.li
       group by l.sk
     ),
+    st_line_q as materialized (
+      select distinct on (mp.system_key, i.po, i.li)
+        i.id, mp.system_key sk
+      from sent007 i
+      join mapping_systemkey_po mp on mp.mps_id = i.mps_id
+      where mp.system_key in (select sk from waiting_sk)
+      order by mp.system_key, i.po, i.li, i.id desc
+    ),
+    st_ack_q as materialized (
+      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
+      from oracle_fusion_intinv_007_ack a where a.interface_id_ref in (select id from st_line_q)
+      order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc
+    ),
+    has_success as materialized (
+      select distinct l.sk from st_line_q l
+      join st_ack_q k on k.interface_id_ref = l.id
+      where k.ack_status = 'SUCCESS'
+    ),
     vendor_sk as materialized (
       select p.system_key sk, max(nullif(p.vendor_code,'')) v
       from mapping_systemkey_po p
@@ -800,16 +845,19 @@ const Q = {
       select sk.sk, vs.v,
         coalesce(g.d, to_char(current_date, 'YYYY-MM-DD')) d,
         coalesce(g.a, 0) a,
-        case when g.lines is null then 'Waiting ACK'
-             when g.err > 0 then 'ACK Error'
-             when g.ok = g.lines then 'ACK Success'
+        case when coalesce(g.ok, 0) = coalesce(g.lines, 0) and coalesce(g.err, 0) = 0 and g.lines is not null
+               then 'ACK Success'
+             when coalesce(g.ok, 0) > 0 then 'Partial ACK'
+             when coalesce(g.err, 0) > 0 then 'ACK Error'
              else 'Waiting ACK' end as st
       from done_sk sk
       left join st_agg g on g.sk = sk.sk
       left join vendor_sk vs on vs.sk = sk.sk
       union all
-      select w.sk, w.vc, coalesce(wv.d, to_char(current_date, 'YYYY-MM-DD')), coalesce(wv.a, 0), 'Not Sent'
+      select w.sk, w.vc, coalesce(wv.d, to_char(current_date, 'YYYY-MM-DD')), coalesce(wv.a, 0),
+        case when hs.sk is not null then 'Partial ACK' else 'Not Sent' end
       from waiting_sk w
+      left join has_success hs on hs.sk = w.sk
       left join wait_val wv on wv.sk = w.sk
     )
     select v, st as s, d, count(*) n, coalesce(sum(a), 0)::bigint a from u group by 1,2,3`,
@@ -1532,7 +1580,8 @@ function toneOf(label) {
   if (/reject|cancel|dropped|ack error/.test(l)) return 'bad'
   if (/fully approved|fully implemented|^approved|ack success|has bf on master tracker/.test(l)) return 'ok'
   if (/^backfill\b/.test(l)) return 'neutral'
-  if (/waiting|progress|draft|reserved|ready|await|pending|no workflow|not sent|not approved|\bneed\b/.test(l)) return 'wait'
+  // Partial ACK before generic "ack success" ok-match is avoided by checking partial first via "partial|waiting|..."
+  if (/partial ack|waiting|progress|draft|reserved|ready|await|pending|no workflow|not sent|not approved|\bneed\b/.test(l)) return 'wait'
   return 'neutral'
 }
 
@@ -1595,6 +1644,11 @@ async function main() {
   }
   const started = Date.now()
   const runner = process.env.PMIS_DATABASE_URL ? await makePgRunner() : await makeDbxRunner()
+  if (VERBOSE) {
+    const mode = process.env.PMIS_DATABASE_URL ? 'pg' : 'dbx'
+    const host = process.env.PMIS_DATABASE_URL?.replace(/^.*@/, '').replace(/\/.*$/, '') || DBX_CONNECTION
+    console.error(`[sanitation] runner=${mode} host=${host}`)
+  }
   const timings = {}
   const raw = {}
   const failed = []

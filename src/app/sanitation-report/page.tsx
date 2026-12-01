@@ -30,8 +30,8 @@ const CARDS: CardDef[] = [
   { key: 'baseline', title: 'Baseline', tone: 'navy', hint: 'Counted per unique system key that already has an MPS transaction. A key counts if it appears on a Baseline module record or has any Master Tracker header containing "_bf" with a value. When both exist, status comes from the latest Baseline module record; Master Tracker-only keys use status "Has BF on Master tracker". The "of" number is the total MPS system keys including Reserved/Ready.' },
   { key: 'caf', title: 'CAF', tone: 'orange', hint: 'Counted per caf_no, current CAF status.' },
   { key: 'crRelocation', title: 'Change Request', tone: 'red', hint: 'Counted per CR number (type Relocation), latest status; vendor via system key.' },
-  { key: 'matc', title: 'MATC / BABT', tone: 'violet', hint: 'Counted per unique system key. Status uses workflow priority across all MATC/BABT BAs for that key (Fully Approved > In Progress > Rejected > No Workflow). Only system keys that have an MPS transaction and at least one material line (not service-only) are counted; the "of" number is all such material-line system keys including Reserved/Ready. Rp beside the count = material-line PO value of those MATC system keys; Rp beside "of" = material-line PO value of the full material-line MPS universe (including Reserved/Ready). Fusion GR Material matches material INTINV-005 files across all Fully Approved MATC BAs for each system key.' },
-  { key: 'siteTransfer', title: 'Site Transfer', tone: 'orange', hint: 'Site-to-site transfer to Oracle Fusion (INTINV-007). Universe = done exports ∪ PMIS scheduler queue (Filter A: MOS AF, Current≠Destination, Fusion PO, excluding PO-AUC migration). Big number = keys already exported and not still queued. Not Sent = ready to send (pass Filter A+B on every material needy line; service lines ignored). Waiting Site Transfer Eligibility = in Filter A but blocked by Filter B (qty/GR/GI/ACK-005/resolve). ACK from latest ACK per export line. Rp = transfer qty × PO net (IDR) for sent; needy-line PO value for queue statuses.' },
+  { key: 'matc', title: 'MATC / BABT', tone: 'violet', hint: '1) Fusion / sap-fusion POs only (BAs with any out-of-scope PO are excluded). 2) System key must already have an MPS transaction. 3) At least one material line is required (service-only excluded). 4) One system key = one status across all MATC/BABT BAs, priority Fully Approved > In Progress > Rejected. 5) The "of" number is all material-line MPS system keys including Reserved/Ready. 6) Rp beside the count = material-line PO value of those MATC keys; Rp beside "of" = that full material MPS universe. 7) Fusion GR Material matches material INTINV-005 files across all Fully Approved MATC BAs for each system key.' },
+  { key: 'siteTransfer', title: 'Site Transfer', tone: 'orange', hint: 'Site-to-site transfer to Oracle Fusion (INTINV-007). Universe = done exports ∪ PMIS scheduler queue (Filter A: MOS AF, Current≠Destination, Fusion PO, excluding PO-AUC migration). Big number = keys not in incomplete statuses. Not Sent = not yet sent to Fusion but pass Filter A+B (ready). Waiting Site Transfer Eligibility = Filter A but blocked by Filter B. Partial ACK = at least one export line ACK SUCCESS, but not fully done (still queued needy lines, or some lines still waiting/ERROR). Waiting ACK = sent to Fusion, no ACK yet. ACK Success = all export lines SUCCESS and not queued. ACK Error = ERROR only (no SUCCESS). ACK from latest ACK per export line. Rp = transfer qty × PO net (IDR) for sent; needy-line PO value for queue/partial.' },
   { key: 'patp', title: 'Acceptance - PATP', tone: 'violet', hint: 'Counted per unique system key that Master Scope Acceptance requires for PATP. If any PATP for the key was Fully Approved, status stays Fully Approved; otherwise the latest acceptance status is used. The "of" number is MPS system keys (including Reserved/Ready) that require PATP per Master Scope Acceptance. Rp beside the count = Current Realisation on the preferred PATP (Fully Approved when present, else latest; mapped quantity x latest PO net price, IDR, PO-based lines only; WO-only has no value). Rp beside "of" = MPS/PO mapped value (all IDR lines) for every system key in that PATP-required universe when the snapshot includes that amount. Fusion funnel (Fully Approved keys): GI Material Rp = material MPS PO only; GR Service Rp = service MPS PO only; Fixed Asset Rp = full MPS transaction (material + service).' },
   { key: 'fatp', title: 'Acceptance - FATP', tone: 'cyan', hint: 'Counted per unique system key that Master Scope Acceptance requires for FATP, using its latest FATP acceptance (status of that acceptance). The "of" number is MPS system keys (including Reserved/Ready) that require FATP per Master Scope Acceptance (project type + scope category).' },
   { key: 'endorsement', title: 'Endorsement', tone: 'teal', hint: 'Counted per unique system key, using its latest endorsement (approval status of that system key).' },
@@ -40,7 +40,9 @@ const CARDS: CardDef[] = [
 
 const NOT_SENT = 'Not Sent'
 const ST_WAITING_ELIGIBILITY = 'Waiting Site Transfer Eligibility'
-const ST_QUEUE_LABELS = new Set([NOT_SENT, ST_WAITING_ELIGIBILITY])
+const PARTIAL_ACK = 'Partial ACK'
+/** Incomplete = still open work; excluded from Site Transfer big number X. */
+const ST_INCOMPLETE = new Set([NOT_SENT, ST_WAITING_ELIGIBILITY, PARTIAL_ACK])
 const GRID = 'grid min-h-0 flex-1 grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-12 lg:grid-rows-3'
 /** Baris 1 (index 0–3): span 3 → 4 card. Baris 2–3: span 4 → 3 card. String utuh untuk Tailwind JIT. */
 const cardSpan = (index: number) => (index < 4 ? 'lg:col-span-3' : 'lg:col-span-4')
@@ -129,14 +131,14 @@ function Report() {
                 c.key === 'mps'
                   ? aggregateCombined([snap.modules.mps, snap.modules.mpsReserved], vendorSet, range)
                   : aggregate(snap.modules[c.key] ?? [], vendorSet, range)
-              // Site Transfer: X = sudah terkirim; kurangi Not Sent + Waiting Site Transfer Eligibility dari universe.
-              const stQueue = c.key === 'siteTransfer'
-                ? a.statuses.filter((s) => ST_QUEUE_LABELS.has(s.label))
+              // Site Transfer: X = universe − incomplete (Not Sent / Waiting Eligibility / Partial ACK).
+              const stIncomplete = c.key === 'siteTransfer'
+                ? a.statuses.filter((s) => ST_INCOMPLETE.has(s.label))
                 : []
-              const stQueueCount = stQueue.reduce((sum, s) => sum + s.count, 0)
-              const stQueueAmount = stQueue.reduce((sum, s) => sum + (s.amount ?? 0), 0)
-              const xCount = a.created - stQueueCount
-              const xAmount = a.amount !== undefined ? a.amount - stQueueAmount : undefined
+              const stIncompleteCount = stIncomplete.reduce((sum, s) => sum + s.count, 0)
+              const stIncompleteAmount = stIncomplete.reduce((sum, s) => sum + (s.amount ?? 0), 0)
+              const xCount = a.created - stIncompleteCount
+              const xAmount = a.amount !== undefined ? a.amount - stIncompleteAmount : undefined
               let note: ReactNode
               if (c.key === 'matc' && snap.modules.matcGr) {
                 const gr = aggregate(snap.modules.matcGr, vendorSet, range)

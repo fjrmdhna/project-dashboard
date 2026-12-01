@@ -1,7 +1,8 @@
 'use client'
 
-import { useEffect, useId, useState, type CSSProperties } from 'react'
-import { fmt } from './ModuleCard'
+import { useEffect, useId, useState, type CSSProperties, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
+import { fmt, useModuleCardHost } from './ModuleCard'
 import { formatIdr, formatIdrFull, pct, type StatusItem } from '@/lib/sanitation-report/aggregate'
 import { BAR_ORDER, COLOR, TONE_BG, TONE_GROUP } from './tones'
 
@@ -41,6 +42,7 @@ function Row({
   className = 'flex',
   showAmountCol,
   onClick,
+  wrapLabel = false,
 }: {
   s: StatusItem
   total: number
@@ -48,20 +50,25 @@ function Row({
   /** Cadangkan kolom Rp agar sejajar antar-card (kosong jika status tidak punya amount). */
   showAmountCol?: boolean
   onClick?: () => void
+  /** All-statuses panel: tampilkan label penuh. */
+  wrapLabel?: boolean
 }) {
   const shown = shortStatusLabel(s.label)
   const body = (
     <>
-      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${TONE_BG[s.tone]}`} aria-hidden />
-      <span className="min-w-0 flex-1 truncate" title={s.label}>
+      <span className={`mt-0.5 h-1.5 w-1.5 shrink-0 rounded-full ${TONE_BG[s.tone]}`} aria-hidden />
+      <span
+        className={`min-w-0 flex-1 ${wrapLabel ? 'whitespace-normal break-words' : 'truncate'}`}
+        title={s.label}
+      >
         {shown}
         {onClick ? <span className="ml-0.5 text-teal-700">→</span> : null}
       </span>
-      <span className="w-11 shrink-0 text-right font-bold tabular-nums text-slate-900">{fmt(s.count)}</span>
-      <span className="w-7 shrink-0 text-right tabular-nums text-slate-500">{pct(s.count, total)}</span>
+      <span className="w-12 shrink-0 text-right font-bold tabular-nums text-slate-900">{fmt(s.count)}</span>
+      <span className="w-8 shrink-0 text-right tabular-nums text-slate-500">{pct(s.count, total)}</span>
       {showAmountCol && (
         <span
-          className="w-[4.25rem] shrink-0 truncate text-right tabular-nums text-slate-600"
+          className="w-[4.5rem] shrink-0 truncate text-right tabular-nums text-slate-600"
           title={s.amount !== undefined ? formatIdrFull(s.amount) : undefined}
         >
           {s.amount !== undefined ? formatIdr(s.amount) : ''}
@@ -75,7 +82,7 @@ function Row({
         <button
           type="button"
           onClick={onClick}
-          className="flex w-full min-w-0 items-center gap-1 rounded text-left text-[10px] leading-3 text-slate-700 hover:bg-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600"
+          className="flex w-full min-w-0 items-start gap-1.5 rounded text-left text-[10px] leading-3 text-slate-700 hover:bg-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600"
         >
           {body}
         </button>
@@ -83,7 +90,7 @@ function Row({
     )
   }
   return (
-    <li className={`${className} min-w-0 items-center gap-1 text-[10px] leading-3 text-slate-700`}>
+    <li className={`${className} min-w-0 items-start gap-1.5 text-[10px] leading-3 text-slate-700`}>
       {body}
     </li>
   )
@@ -155,7 +162,7 @@ export function StatusBar({
 
 /**
  * Semua baris status di-render; yang tidak muat terpotong oleh overflow card.
- * Tombol "All statuses" tetap di bawah (selalu klikable) untuk popover penuh.
+ * "All statuses" menimpa seluruh ModuleCard (bukan popup), ukuran card tetap, list discroll.
  * `tall` dipertahankan agar pemanggil lama tidak rusak (tidak lagi membatasi jumlah baris).
  */
 export function StatusBreakdown({
@@ -183,8 +190,15 @@ export function StatusBreakdown({
 }) {
   const [open, setOpen] = useState(false)
   const [drillLabel, setDrillLabel] = useState<string | null>(null)
+  const [hostEl, setHostEl] = useState<HTMLElement | null>(null)
   const id = useId()
+  const cardHost = useModuleCardHost()
   const drill = drillLabel ? statusDrilldowns?.[drillLabel] : undefined
+
+  useEffect(() => {
+    setHostEl(cardHost?.current ?? null)
+  }, [cardHost, open, drillLabel])
+
   useEffect(() => {
     if (!open && !drillLabel) return
     const onKey = (e: KeyboardEvent) => {
@@ -210,6 +224,105 @@ export function StatusBreakdown({
   const anomalyTotal = anomalies.reduce((sum, s) => sum + s.count, 0)
   const drillTotal = drill?.statuses.reduce((sum, s) => sum + s.count, 0) ?? 0
   const drillShowAmount = drill?.statuses.some((s) => s.amount !== undefined) ?? false
+
+  const cardPanel = (opts: {
+    panelId?: string
+    panelTitle: string
+    onClose: () => void
+    zClass: string
+    body: ReactNode
+  }) => (
+    <div
+      id={opts.panelId}
+      role="dialog"
+      aria-label={opts.panelTitle}
+      className={`absolute inset-0 ${opts.zClass} flex flex-col bg-white pl-3 pr-3 pt-1.5 pb-2`}
+    >
+      <div className="mb-1 flex shrink-0 items-center justify-between gap-2">
+        <span className="min-w-0 truncate text-[10px] font-bold uppercase tracking-wider text-slate-700">
+          {opts.panelTitle}
+        </span>
+        <button
+          type="button"
+          autoFocus
+          onClick={opts.onClose}
+          aria-label="Close"
+          className="rounded px-1.5 text-sm font-bold text-slate-600 hover:bg-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600"
+        >
+          ×
+        </button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto">{opts.body}</div>
+    </div>
+  )
+
+  const allStatusesPanel =
+    open &&
+    cardPanel({
+      panelId: id,
+      panelTitle: `${title} · all statuses`,
+      onClose: () => setOpen(false),
+      zClass: 'z-20',
+      body: (
+        <>
+          <ul className="space-y-1">
+            {main.map((s) => (
+              <Row
+                key={s.label}
+                s={s}
+                total={total}
+                showAmountCol={showAmountCol}
+                wrapLabel
+                className="flex"
+                onClick={
+                  statusDrilldowns?.[s.label]
+                    ? () => {
+                        setOpen(false)
+                        setDrillLabel(s.label)
+                      }
+                    : undefined
+                }
+              />
+            ))}
+          </ul>
+          {anomalies.length > 0 && (
+            <div className="mt-1 space-y-1 border-t border-slate-100 pt-1">
+              <p className="text-[9px] font-bold uppercase tracking-wider text-slate-500">Anomalies</p>
+              <ul className="space-y-1">
+                {anomalies.map((s) => (
+                  <Row key={s.label} s={s} total={total} showAmountCol={showAmountCol} wrapLabel className="flex" />
+                ))}
+              </ul>
+            </div>
+          )}
+        </>
+      ),
+    })
+
+  const drillPanel =
+    drill &&
+    cardPanel({
+      panelTitle: drill.title,
+      onClose: () => setDrillLabel(null),
+      zClass: 'z-30',
+      body:
+        drill.statuses.length === 0 ? (
+          <p className="text-[10px] text-slate-500">{drill.emptyHint || 'No breakdown available.'}</p>
+        ) : (
+          <ul className="space-y-1">
+            {drill.statuses.map((s) => (
+              <Row
+                key={s.label}
+                s={s}
+                total={drillTotal || s.count}
+                showAmountCol={drillShowAmount}
+                wrapLabel
+                className="flex"
+              />
+            ))}
+          </ul>
+        ),
+    })
 
   return (
     <div className="relative flex h-full min-h-0 flex-col gap-0.5 overflow-hidden">
@@ -260,89 +373,9 @@ export function StatusBreakdown({
         </button>
       )}
 
-      {open && (
-        <div
-          id={id}
-          role="dialog"
-          aria-label={`${title} – all statuses`}
-          className="absolute inset-0 z-10 flex flex-col bg-white pl-3 pr-3 pt-1.5 pb-2"
-        >
-          <div className="mb-1 flex items-center justify-between">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-700">{title} · all statuses</span>
-            <button
-              type="button"
-              autoFocus
-              onClick={() => setOpen(false)}
-              aria-label="Close"
-              className="rounded px-1.5 text-sm font-bold text-slate-600 hover:bg-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600"
-            >
-              ×
-            </button>
-          </div>
-          <div className="min-h-0 flex-1 space-y-1 overflow-auto">
-            <ul className="space-y-1">
-              {main.map((s) => (
-                <Row
-                  key={s.label}
-                  s={s}
-                  total={total}
-                  showAmountCol={showAmountCol}
-                  onClick={statusDrilldowns?.[s.label] ? () => { setOpen(false); setDrillLabel(s.label) } : undefined}
-                />
-              ))}
-            </ul>
-            {anomalies.length > 0 && (
-              <div className="space-y-1 border-t border-slate-100 pt-1">
-                <p className="text-[9px] font-bold uppercase tracking-wider text-slate-500">Anomalies</p>
-                <ul className="space-y-1">
-                  {anomalies.map((s) => (
-                    <Row key={s.label} s={s} total={total} showAmountCol={showAmountCol} />
-                  ))}
-                </ul>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {drill && (
-        <div
-          role="dialog"
-          aria-label={drill.title}
-          className="absolute inset-0 z-20 flex flex-col bg-white pl-3 pr-3 pt-1.5 pb-2"
-        >
-          <div className="mb-1 flex items-center justify-between gap-2">
-            <span className="min-w-0 truncate text-[10px] font-bold uppercase tracking-wider text-slate-700">
-              {drill.title}
-            </span>
-            <button
-              type="button"
-              autoFocus
-              onClick={() => setDrillLabel(null)}
-              aria-label="Close"
-              className="rounded px-1.5 text-sm font-bold text-slate-600 hover:bg-slate-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600"
-            >
-              ×
-            </button>
-          </div>
-          <div className="min-h-0 flex-1 space-y-1 overflow-auto">
-            {drill.statuses.length === 0 ? (
-              <p className="text-[10px] text-slate-500">{drill.emptyHint || 'No breakdown available.'}</p>
-            ) : (
-              <ul className="space-y-1">
-                {drill.statuses.map((s) => (
-                  <Row
-                    key={s.label}
-                    s={s}
-                    total={drillTotal || s.count}
-                    showAmountCol={drillShowAmount}
-                  />
-                ))}
-              </ul>
-            )}
-          </div>
-        </div>
-      )}
+      {/* Cover entire ModuleCard (same size); fallback to local absolute if host missing. */}
+      {hostEl && allStatusesPanel ? createPortal(allStatusesPanel, hostEl) : allStatusesPanel}
+      {hostEl && drillPanel ? createPortal(drillPanel, hostEl) : drillPanel}
     </div>
   )
 }

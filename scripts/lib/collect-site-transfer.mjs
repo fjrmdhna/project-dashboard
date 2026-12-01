@@ -454,7 +454,7 @@ export async function collectSiteTransferRows(client, opts) {
     `)
   })
 
-  await step('rollup', async () => {
+  await step('ready_val', async () => {
     await client.query(`
       create temp table st_ready_sk as
       select sk, max(vc) as vc
@@ -478,7 +478,11 @@ export async function collectSiteTransferRows(client, opts) {
       left join po_price pp on pp.po = n.po and pp.li = n.li
       group by n.sk;
       create index on st_wait_val (sk);
+    `)
+  })
 
+  await step('sent_load', async () => {
+    await client.query(`
       create temp table st_scope_po as
       select po from (${scopePoSql}) s(po);
       create index on st_scope_po (po);
@@ -491,6 +495,8 @@ export async function collectSiteTransferRows(client, opts) {
       from oracle_fusion_intinv_007_interface i
       where coalesce(i.export_status,'') <> 'GATE_FILTERED'
         and (i.record_status is null or i.record_status <> 'ERROR');
+      create index on st_sent007 (mps_id);
+      create index on st_sent007 (id);
 
       create temp table st_moving_sk as
       select distinct m.system_key sk
@@ -515,7 +521,11 @@ export async function collectSiteTransferRows(client, opts) {
       select s.sk from st_sent_sk s
       where s.sk not in (select sk from st_waiting_sk);
       create index on st_done_sk (sk);
+    `)
+  })
 
+  await step('done_ack', async () => {
+    await client.query(`
       create temp table st_po_price_sent as
       select distinct on (t.po_number, t.line_subline)
         t.po_number po, t.line_subline li, t.net_price::numeric np
@@ -531,6 +541,7 @@ export async function collectSiteTransferRows(client, opts) {
       join mapping_systemkey_po mp on mp.mps_id = i.mps_id
       where mp.system_key in (select sk from st_done_sk)
       order by mp.system_key, i.po, i.li, i.id desc;
+      create index on st_line (id);
 
       create temp table st_ack as
       select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
@@ -547,6 +558,7 @@ export async function collectSiteTransferRows(client, opts) {
       left join st_ack k on k.interface_id_ref = l.id
       left join st_po_price_sent pp on pp.po = l.po and pp.li = l.li
       group by l.sk;
+      create index on st_agg (sk);
 
       create temp table st_vendor_sk as
       select p.system_key sk, max(nullif(p.vendor_code,'')) v
@@ -554,12 +566,50 @@ export async function collectSiteTransferRows(client, opts) {
       where p.system_key in (select sk from st_done_sk)
         and p.po in (select po from st_scope_po)
       group by p.system_key;
+    `)
+  })
 
+  await step('queue_partial', async () => {
+    // Narrow waiting→mps first, then join st_sent007 (indexed), then latest ACK only for those ids.
+    await client.query(`
+      create temp table st_wait_mps as
+      select distinct m.system_key sk, nullif(trim(m.mps_id),'') mps_id
+      from mapping_systemkey_po m
+      where m.system_key in (select sk from st_waiting_sk)
+        and nullif(trim(m.mps_id),'') is not null;
+      create index on st_wait_mps (mps_id);
+      create index on st_wait_mps (sk);
+
+      create temp table st_line_q as
+      select distinct on (w.sk, s.po, s.li) s.id, w.sk
+      from st_sent007 s
+      join st_wait_mps w on w.mps_id = s.mps_id
+      order by w.sk, s.po, s.li, s.id desc;
+      create index on st_line_q (id);
+
+      create temp table st_ack_q as
+      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
+      from oracle_fusion_intinv_007_ack a
+      where a.interface_id_ref in (select id from st_line_q)
+      order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc;
+
+      create temp table st_has_success as
+      select distinct l.sk
+      from st_line_q l
+      join st_ack_q k on k.interface_id_ref = l.id
+      where k.ack_status = 'SUCCESS';
+      create index on st_has_success (sk);
+    `)
+  })
+
+  await step('out', async () => {
+    await client.query(`
       create temp table st_out as
       select vs.v,
-        case when g.lines is null then 'Waiting ACK'
-             when g.err > 0 then 'ACK Error'
-             when g.ok = g.lines then 'ACK Success'
+        case when coalesce(g.ok, 0) = coalesce(g.lines, 0) and coalesce(g.err, 0) = 0 and g.lines is not null
+               then 'ACK Success'
+             when coalesce(g.ok, 0) > 0 then 'Partial ACK'
+             when coalesce(g.err, 0) > 0 then 'ACK Error'
              else 'Waiting ACK' end as s,
         coalesce(g.d, to_char(current_date, 'YYYY-MM-DD')) as d,
         coalesce(g.a, 0)::bigint as a,
@@ -568,15 +618,20 @@ export async function collectSiteTransferRows(client, opts) {
       left join st_agg g on g.sk = sk.sk
       left join st_vendor_sk vs on vs.sk = sk.sk
       union all
-      select r.vc, 'Not Sent', coalesce(wv.d, to_char(current_date, 'YYYY-MM-DD')),
+      select r.vc,
+        case when h.sk is not null then 'Partial ACK' else 'Not Sent' end,
+        coalesce(wv.d, to_char(current_date, 'YYYY-MM-DD')),
         coalesce(wv.a, 0)::bigint, 1
       from st_ready_sk r
+      left join st_has_success h on h.sk = r.sk
       left join st_wait_val wv on wv.sk = r.sk
       union all
-      select w.vc, 'Waiting Site Transfer Eligibility',
+      select w.vc,
+        case when h.sk is not null then 'Partial ACK' else 'Waiting Site Transfer Eligibility' end,
         coalesce(wv.d, to_char(current_date, 'YYYY-MM-DD')),
         coalesce(wv.a, 0)::bigint, 1
       from st_waiting_sk w
+      left join st_has_success h on h.sk = w.sk
       left join st_wait_val wv on wv.sk = w.sk
       where w.sk not in (select sk from st_ready_sk);
     `)
