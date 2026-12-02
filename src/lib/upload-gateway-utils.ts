@@ -22,6 +22,13 @@ export function excelDateToISO(value: ExcelCellValue): string | null {
     if (typeof value === 'string') {
       const trimmed = value.trim()
       if (!trimmed) return null
+      // SheetJS raw:false can stringify Excel serials; Date.parse treats them as years.
+      if (/^\d{5,7}(?:\.\d+)?$/.test(trimmed)) {
+        const serial = Number(trimmed)
+        if (serial > 2958465) return null
+        const date = new Date(Math.round((serial - 25569) * 86400 * 1000))
+        return Number.isNaN(date.getTime()) ? null : date.toISOString()
+      }
       const date = new Date(trimmed)
       return Number.isNaN(date.getTime()) ? null : date.toISOString()
     }
