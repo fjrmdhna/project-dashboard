@@ -66,6 +66,13 @@ function Report() {
     options,
     selected,
     setSelected,
+    selectedYears,
+    yearOptions,
+    setSelectedYears,
+    selectedProjectTypes,
+    projectTypeOptions,
+    setSelectedProjectTypes,
+    extraFilters,
     selection,
     setSelection,
     range,
@@ -78,8 +85,8 @@ function Report() {
     refresh,
   } = useSanitationReport()
 
-  const cafWaiting = snap ? sumCount(snap.modules.cafAction, vendorSet, range) : 0
-  const active = snap ? modulesWithTransactions(snap, vendorSet, range) : 0
+  const cafWaiting = snap ? sumCount(snap.modules.cafAction, vendorSet, range, extraFilters) : 0
+  const active = snap ? modulesWithTransactions(snap, vendorSet, range, extraFilters) : 0
   const title = `${scope} Transactions on PMIS ${periodText}`
 
   return (
@@ -89,6 +96,12 @@ function Report() {
       options={options}
       selected={selected}
       onVendorsChange={setSelected}
+      yearOptions={yearOptions}
+      selectedYears={selectedYears}
+      onYearsChange={setSelectedYears}
+      projectTypeOptions={projectTypeOptions}
+      selectedProjectTypes={selectedProjectTypes}
+      onProjectTypesChange={setSelectedProjectTypes}
       selection={selection}
       rangeLabel={rangeLabel}
       minDate={snap?.since ?? ''}
@@ -129,8 +142,8 @@ function Report() {
             {CARDS.map((c, i) => {
               const a =
                 c.key === 'mps'
-                  ? aggregateCombined([snap.modules.mps, snap.modules.mpsReserved], vendorSet, range)
-                  : aggregate(snap.modules[c.key] ?? [], vendorSet, range)
+                  ? aggregateCombined([snap.modules.mps, snap.modules.mpsReserved], vendorSet, range, extraFilters)
+                  : aggregate(snap.modules[c.key] ?? [], vendorSet, range, extraFilters)
               // Site Transfer: X = universe − incomplete (Not Sent / Waiting Eligibility / Partial ACK).
               const stIncomplete = c.key === 'siteTransfer'
                 ? a.statuses.filter((s) => ST_INCOMPLETE.has(s.label))
@@ -141,12 +154,12 @@ function Report() {
               const xAmount = a.amount !== undefined ? a.amount - stIncompleteAmount : undefined
               let note: ReactNode
               if (c.key === 'matc' && snap.modules.matcGr) {
-                const gr = aggregate(snap.modules.matcGr, vendorSet, range)
+                const gr = aggregate(snap.modules.matcGr, vendorSet, range, extraFilters)
                 note = <PatpFusionMini total={gr.created} basis="Fully Approved system key" legs={[{ label: 'GR Material', interfaceId: 'INTINV-005', statuses: gr.statuses }]} />
               }
               if (c.key === 'cac' && snap.modules.cacGr && snap.modules.cacFa) {
-                const grs = aggregate(snap.modules.cacGr, vendorSet, range)
-                const fa = aggregate(snap.modules.cacFa, vendorSet, range)
+                const grs = aggregate(snap.modules.cacGr, vendorSet, range, extraFilters)
+                const fa = aggregate(snap.modules.cacFa, vendorSet, range, extraFilters)
                 note = (
                   <PatpFusionMini
                     total={grs.created}
@@ -159,9 +172,9 @@ function Report() {
                 )
               }
               if (c.key === 'patp' && snap.modules.patpGi && snap.modules.patpGr && snap.modules.patpFa) {
-                const gi = aggregate(snap.modules.patpGi, vendorSet, range)
-                const grs = aggregate(snap.modules.patpGr, vendorSet, range)
-                const fa = aggregate(snap.modules.patpFa, vendorSet, range)
+                const gi = aggregate(snap.modules.patpGi, vendorSet, range, extraFilters)
+                const grs = aggregate(snap.modules.patpGr, vendorSet, range, extraFilters)
+                const fa = aggregate(snap.modules.patpFa, vendorSet, range, extraFilters)
                 note = (
                   <PatpFusionMini
                     total={gi.created}
@@ -191,20 +204,20 @@ function Report() {
                   amountLabel={xyAmount && xAmount !== undefined ? formatIdr(xAmount) : undefined}
                   subValue={
                     c.key === 'baseline'
-                      ? `of ${fmt(aggregateCombined([snap.modules.mps, snap.modules.mpsReserved], vendorSet, range).created)} system key`
+                      ? `of ${fmt(aggregateCombined([snap.modules.mps, snap.modules.mpsReserved], vendorSet, range, extraFilters).created)} system key`
                       : c.key === 'matc' && snap.modules.mpsMaterial
-                        ? ofLabel(aggregate(snap.modules.mpsMaterial, vendorSet, range))
+                        ? ofLabel(aggregate(snap.modules.mpsMaterial, vendorSet, range, extraFilters))
                         : c.key === 'siteTransfer'
                           ? ofLabel(a)
                         : c.key === 'fatp' && snap.modules.fatpScope
-                          ? `of ${fmt(aggregate(snap.modules.fatpScope, vendorSet, range).created)} system key`
+                          ? `of ${fmt(aggregate(snap.modules.fatpScope, vendorSet, range, extraFilters).created)} system key`
                           : c.key === 'patp' && snap.modules.patpScope
-                            ? ofLabel(aggregate(snap.modules.patpScope, vendorSet, range))
+                            ? ofLabel(aggregate(snap.modules.patpScope, vendorSet, range, extraFilters))
                             : c.key === 'cac'
                               ? ofLabel({
-                                  created: aggregateCombined([snap.modules.mps, snap.modules.mpsReserved], vendorSet, range).created,
+                                  created: aggregateCombined([snap.modules.mps, snap.modules.mpsReserved], vendorSet, range, extraFilters).created,
                                   amount: snap.modules.mpsService
-                                    ? aggregate(snap.modules.mpsService, vendorSet, range).amount
+                                    ? aggregate(snap.modules.mpsService, vendorSet, range, extraFilters).amount
                                     : undefined,
                                 })
                               : a.amount !== undefined ? formatIdr(a.amount) : undefined

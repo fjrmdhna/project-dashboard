@@ -1,7 +1,7 @@
 export type Tone = 'ok' | 'wait' | 'bad' | 'neutral'
 
-/** Satu baris agregat: vendor × status × hari dibuat (`d` = YYYY-MM-DD; null = tanpa tanggal). `x` hanya Baseline (jumlah site). `a` = nilai IDR (opsional, saat ini hanya MATC). */
-export type Row = { v: string; s: string; t: Tone; n: number; d?: string | null; x?: number; a?: number }
+/** Satu baris agregat: vendor × status × hari dibuat (`d` = YYYY-MM-DD; null = tanpa tanggal) × project_type (`p`). `x` hanya Baseline (jumlah site). `a` = nilai IDR. */
+export type Row = { v: string; s: string; t: Tone; n: number; d?: string | null; p?: string; x?: number; a?: number }
 
 export type ModuleKey =
   | 'baseline'
@@ -31,6 +31,8 @@ export type SanitationSnapshot = {
   since: string
   durationMs: number
   vendors: { code: string; name: string }[]
+  /** Kamus project type (`id` cocok dengan `Row.p`). Opsional untuk backward-compat snapshot lama. */
+  projectTypes?: { id: string; name: string }[]
   /**
    * Opsional: snapshot yang dibuat sebelum fitur GR/Fusion belum memilikinya.
    * `patpGi`/`patpGr`/`patpFa` = progres Fusion per Fully Approved system key.

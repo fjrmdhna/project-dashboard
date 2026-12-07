@@ -9,6 +9,12 @@ const TONE_SORT_RANK: Record<Tone, number> = { ok: 0, wait: 1, neutral: 1, bad: 
 /** Rentang tanggal inklusif (YYYY-MM-DD). Kosong = tanpa batas. */
 export type DateRange = { from?: string; to?: string }
 
+/** Filter tambahan opsional (Year & Project Type). */
+export type ExtraFilters = {
+  years?: ReadonlySet<string>
+  projectTypes?: ReadonlySet<string>
+}
+
 function inRange(d: string | null | undefined, r: DateRange): boolean {
   if (!d) return true // baris tanpa tanggal (mis. CAF ACTION all-time) tidak difilter
   if (r.from && d < r.from) return false
@@ -17,16 +23,25 @@ function inRange(d: string | null | undefined, r: DateRange): boolean {
 }
 
 /** vendors kosong = semua vendor. */
-export function aggregate(rows: Row[], vendors: ReadonlySet<string>, range: DateRange = {}): Aggregated {
+export function aggregate(
+  rows: Row[],
+  vendors: ReadonlySet<string>,
+  range: DateRange = {},
+  extra?: ExtraFilters,
+): Aggregated {
   const map = new Map<string, StatusItem>()
   let created = 0
-  let extra = 0
+  let extraCount = 0
   let amount: number | undefined
+  const years = extra?.years
+  const projectTypes = extra?.projectTypes
   for (const r of rows) {
     if (vendors.size > 0 && !vendors.has(r.v)) continue
     if (!inRange(r.d, range)) continue
+    if (years && years.size > 0 && r.d && !years.has(r.d.slice(0, 4))) continue
+    if (projectTypes && projectTypes.size > 0 && !projectTypes.has(r.p ?? 'UNKNOWN')) continue
     created += r.n
-    extra += r.x ?? 0
+    extraCount += r.x ?? 0
     const cur = map.get(r.s) ?? { label: r.s, tone: r.t, count: 0 }
     cur.count += r.n
     if (r.a !== undefined) {
@@ -38,7 +53,7 @@ export function aggregate(rows: Row[], vendors: ReadonlySet<string>, range: Date
   const statuses = [...map.values()].sort(
     (a, b) => TONE_SORT_RANK[a.tone] - TONE_SORT_RANK[b.tone] || b.count - a.count || a.label.localeCompare(b.label),
   )
-  return { created, extra, statuses, amount }
+  return { created, extra: extraCount, statuses, amount }
 }
 
 /** Gabungkan beberapa kumpulan baris lalu agregasi (status/Rp ter-merge). */
@@ -46,26 +61,45 @@ export function aggregateCombined(
   rowSets: readonly (readonly Row[] | undefined)[],
   vendors: ReadonlySet<string>,
   range: DateRange = {},
+  extra?: ExtraFilters,
 ): Aggregated {
-  return aggregate(rowSets.flatMap((rows) => rows ?? []), vendors, range)
+  return aggregate(rowSets.flatMap((rows) => rows ?? []), vendors, range, extra)
 }
 
-export function sumCount(rows: Row[], vendors: ReadonlySet<string>, range: DateRange = {}): number {
-  return aggregate(rows, vendors, range).created
+export function sumCount(
+  rows: Row[],
+  vendors: ReadonlySet<string>,
+  range: DateRange = {},
+  extra?: ExtraFilters,
+): number {
+  return aggregate(rows, vendors, range, extra).created
 }
 
-/** Jumlah modul (dari CORE_MODULES) yang punya transaksi untuk vendor & tanggal terpilih. */
+/** Jumlah modul (dari CORE_MODULES) yang punya transaksi untuk filter terpilih. */
 export function modulesWithTransactions(
   snap: SanitationSnapshot,
   vendors: ReadonlySet<string>,
   range: DateRange = {},
+  extra?: ExtraFilters,
 ): number {
   return CORE_MODULES.filter((k: ModuleKey) => {
     if (k === 'mps') {
-      return aggregateCombined([snap.modules.mps, snap.modules.mpsReserved], vendors, range).created > 0
+      return aggregateCombined([snap.modules.mps, snap.modules.mpsReserved], vendors, range, extra).created > 0
     }
-    return sumCount(snap.modules[k] ?? [], vendors, range) > 0
+    return sumCount(snap.modules[k] ?? [], vendors, range, extra) > 0
   }).length
+}
+
+/** Daftar tahun unik (YYYY) dari semua baris snapshot, urut terbaru dulu. */
+export function extractAvailableYears(snap: SanitationSnapshot): string[] {
+  const yrs = new Set<string>()
+  for (const rows of Object.values(snap.modules)) {
+    if (!Array.isArray(rows)) continue
+    for (const r of rows) {
+      if (r.d && r.d.length >= 4) yrs.add(r.d.slice(0, 4))
+    }
+  }
+  return [...yrs].sort((a, b) => b.localeCompare(a))
 }
 
 export function vendorLabel(snap: SanitationSnapshot, code: string): string {

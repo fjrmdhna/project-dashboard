@@ -6,12 +6,14 @@ import useSWR from 'swr'
 import type { DateSelection } from '@/components/sanitation/DateFilter'
 import {
   PRESET_LABEL,
+  extractAvailableYears,
   isISODate,
   isPreset,
   presetRange,
   toISODate,
   vendorLabel,
   type DateRange,
+  type ExtraFilters,
 } from '@/lib/sanitation-report/aggregate'
 import type { SanitationApiResponse } from '@/lib/sanitation-report/types'
 
@@ -73,6 +75,39 @@ export function useSanitationReport() {
     router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false })
   }
 
+  const selectedYears = useMemo(() => (params.get('year') ?? '').split(',').filter(Boolean), [params])
+  const yearSet = useMemo(() => new Set(selectedYears), [selectedYears])
+  const yearOptions = useMemo(
+    () => (snap ? extractAvailableYears(snap).map((y) => ({ value: y, label: y })) : []),
+    [snap],
+  )
+  const setSelectedYears = (years: string[]) => {
+    const sp = new URLSearchParams(params.toString())
+    if (years.length) sp.set('year', years.join(','))
+    else sp.delete('year')
+    const qs = sp.toString()
+    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false })
+  }
+
+  const selectedProjectTypes = useMemo(() => (params.get('pt') ?? '').split(',').filter(Boolean), [params])
+  const projectTypeSet = useMemo(() => new Set(selectedProjectTypes), [selectedProjectTypes])
+  const projectTypeOptions = useMemo(
+    () => (snap?.projectTypes ? snap.projectTypes.map((p) => ({ value: p.id, label: p.name })) : []),
+    [snap],
+  )
+  const setSelectedProjectTypes = (pts: string[]) => {
+    const sp = new URLSearchParams(params.toString())
+    if (pts.length) sp.set('pt', pts.join(','))
+    else sp.delete('pt')
+    const qs = sp.toString()
+    router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false })
+  }
+
+  const extraFilters: ExtraFilters = useMemo(
+    () => ({ years: yearSet, projectTypes: projectTypeSet }),
+    [yearSet, projectTypeSet],
+  )
+
   const rangeParam = params.get('range')
   const fromParam = params.get('from')
   const toParam = params.get('to')
@@ -130,6 +165,15 @@ export function useSanitationReport() {
     vendorSet,
     options,
     setSelected,
+    selectedYears,
+    yearSet,
+    yearOptions,
+    setSelectedYears,
+    selectedProjectTypes,
+    projectTypeSet,
+    projectTypeOptions,
+    setSelectedProjectTypes,
+    extraFilters,
     selection,
     setSelection,
     range,

@@ -41,73 +41,101 @@ export async function collectSiteTransferRows(client, opts) {
 
   await step('filterA', async () => {
     await client.query(`
+      drop table if exists st_scope_po;
+      drop table if exists st_moving;
+      drop table if exists st_moving_mos;
+      drop table if exists st_int007_raw;
+      drop table if exists st_sent_elig;
       drop table if exists st_lines;
       drop table if exists st_waiting_sk;
       drop table if exists st_ready_sk;
       drop table if exists st_out;
 
-      create temp table st_lines as
+      create temp table st_scope_po as
+      select po from (${scopePoSql}) s(po);
+      create index on st_scope_po (po);
+
+      create temp table st_moving as
       with ${migSkCte}
-      scope_po as materialized (${scopePoSql}),
-      fusion_line as materialized (
+      _mig_ok as (select 1)
+      select distinct m.system_key sk, m.po, nullif(trim(m.mps_id),'') mps_id,
+        trim(m.material_line_item) li, trim(m.destination_subtask) dest,
+        trim(m.current_subtask) cur, nullif(trim(m.transaction_id),'') txn_id,
+        nullif(m.vendor_code,'') vc,
+        case when m.quanty_mapping ~ ${numRe} then m.quanty_mapping::numeric end qty
+      from mapping_systemkey_po m
+      join st_scope_po sp on sp.po = m.po
+      where m.system_key is not null and m.system_key <> ''
+        and nullif(trim(m.current_subtask),'') is not null
+        and nullif(trim(m.destination_subtask),'') is not null
+        and trim(m.current_subtask) <> trim(m.destination_subtask)
+        and not exists (select 1 from mig_sk x where x.sk = m.system_key);
+      create index on st_moving (po, li);
+      create index on st_moving (sk);
+
+      create temp table st_moving_mos as
+      with fusion_line as materialized (
         select distinct tp.po_number po, tp.line_subline li
         from transaction_po tp
         where tp.sync_source in ('fusion','sap-fusion')
-          and tp.po_number in (select po from scope_po)
-      ),
-      moving as materialized (
-        select distinct m.system_key sk, m.po, nullif(trim(m.mps_id),'') mps_id,
-          trim(m.material_line_item) li, trim(m.destination_subtask) dest,
-          trim(m.current_subtask) cur, nullif(trim(m.transaction_id),'') txn_id,
-          nullif(m.vendor_code,'') vc,
-          case when m.quanty_mapping ~ ${numRe} then m.quanty_mapping::numeric end qty
-        from mapping_systemkey_po m
-        join scope_po sp on sp.po = m.po
-        join fusion_line fl on fl.po = m.po and fl.li = trim(m.material_line_item)
-        where m.system_key is not null and m.system_key <> ''
-          and nullif(trim(m.current_subtask),'') is not null
-          and nullif(trim(m.destination_subtask),'') is not null
-          and trim(m.current_subtask) <> trim(m.destination_subtask)
-          and not exists (select 1 from mig_sk x where x.sk = m.system_key)
+          and tp.po_number in (select distinct po from st_moving)
       ),
       mos as materialized (
         select distinct sm.system_key sk
         from sitelist_mt sm
-        where sm.system_key in (select distinct sk from moving)
+        where sm.system_key in (select distinct sk from st_moving)
           and nullif(btrim(sm.content_column -> 0 ->> 'mos_af'), '') is not null
           and nullif(btrim(sm.content_column -> 0 ->> 'mos_af'), '-') is not null
-      ),
-      moving_mos as materialized (
-        select m.* from moving m join mos on mos.sk = m.sk
-      ),
-      sent_elig as materialized (
-        select nullif(trim(i.mps_id),'') mps_id,
-          nullif(trim(i.transaction_reference_oracle),'') xref,
-          trim(i.po) po, trim(i.material_line_item) li,
-          nullif(trim(i.transfer_inv_task_oracle),'') dest,
-          i.created_at ct
-        from oracle_fusion_intinv_007_interface i
-        where i.record_status is null or i.record_status <> 'ERROR'
-      ),
-      sent_mps as materialized (
-        select distinct mps_id, po, li from sent_elig where mps_id is not null
+      )
+      select m.*
+      from st_moving m
+      join fusion_line fl on fl.po = m.po and fl.li = m.li
+      join mos on mos.sk = m.sk;
+      create index on st_moving_mos (po);
+      create index on st_moving_mos (mps_id);
+      create index on st_moving_mos (sk);
+
+      -- Load intinv_007 once for both filterA (sent_elig) and sent_load (st_sent007).
+      create temp table st_int007_raw as
+      select i.id, nullif(trim(i.mps_id),'') mps_id,
+        nullif(trim(i.transaction_reference_oracle),'') xref,
+        trim(i.po) po, trim(i.material_line_item) li,
+        nullif(trim(i.transfer_inv_task_oracle),'') dest,
+        i.quantity_gi q, i.created_at ct,
+        coalesce(i.export_status,'') export_status
+      from oracle_fusion_intinv_007_interface i
+      where i.record_status is null or i.record_status <> 'ERROR';
+      create index on st_int007_raw (po);
+      create index on st_int007_raw (mps_id);
+      create index on st_int007_raw (xref);
+
+      create temp table st_sent_elig as
+      select mps_id, xref, po, li, dest, ct
+      from st_int007_raw
+      where po in (select distinct trim(po) from st_moving_mos);
+      create index on st_sent_elig (mps_id, po, li);
+      create index on st_sent_elig (xref, po, li);
+
+      create temp table st_lines as
+      with sent_mps as materialized (
+        select distinct mps_id, po, li from st_sent_elig where mps_id is not null
       ),
       sent_ref as materialized (
-        select distinct xref, po, li from sent_elig where xref is not null
+        select distinct xref, po, li from st_sent_elig where xref is not null
       ),
       last_dest_mps as materialized (
         select distinct on (mps_id, po, li) mps_id, po, li, dest
-        from sent_elig where mps_id is not null and dest is not null
+        from st_sent_elig where mps_id is not null and dest is not null
         order by mps_id, po, li, ct desc nulls last
       ),
       last_dest_ref as materialized (
         select distinct on (xref, po, li) xref, po, li, dest
-        from sent_elig where xref is not null and dest is not null
+        from st_sent_elig where xref is not null and dest is not null
         order by xref, po, li, ct desc nulls last
       )
       select mm.sk, mm.po, mm.li, mm.mps_id, mm.vc, mm.qty, mm.dest, mm.cur, mm.txn_id,
         true as ok
-      from moving_mos mm
+      from st_moving_mos mm
       left join sent_mps sm on sm.mps_id = mm.mps_id and sm.po = trim(mm.po) and sm.li = mm.li
       left join sent_ref sr on sr.xref = mm.sk and sr.po = trim(mm.po) and sr.li = mm.li
       left join last_dest_mps ldm on ldm.mps_id = mm.mps_id and ldm.po = trim(mm.po) and ldm.li = mm.li
@@ -483,18 +511,10 @@ export async function collectSiteTransferRows(client, opts) {
 
   await step('sent_load', async () => {
     await client.query(`
-      create temp table st_scope_po as
-      select po from (${scopePoSql}) s(po);
-      create index on st_scope_po (po);
-
       create temp table st_sent007 as
-      select i.id, nullif(trim(i.mps_id),'') mps_id,
-        nullif(trim(i.transaction_reference_oracle),'') xref,
-        trim(i.po) po, trim(i.material_line_item) li,
-        i.quantity_gi q, i.created_at ct
-      from oracle_fusion_intinv_007_interface i
-      where coalesce(i.export_status,'') <> 'GATE_FILTERED'
-        and (i.record_status is null or i.record_status <> 'ERROR');
+      select id, mps_id, xref, po, li, q, ct
+      from st_int007_raw
+      where export_status <> 'GATE_FILTERED';
       create index on st_sent007 (mps_id);
       create index on st_sent007 (id);
 
@@ -605,7 +625,7 @@ export async function collectSiteTransferRows(client, opts) {
   await step('out', async () => {
     await client.query(`
       create temp table st_out as
-      select vs.v,
+      select sk.sk, vs.v,
         case when coalesce(g.ok, 0) = coalesce(g.lines, 0) and coalesce(g.err, 0) = 0 and g.lines is not null
                then 'ACK Success'
              when coalesce(g.ok, 0) > 0 then 'Partial ACK'
@@ -618,7 +638,7 @@ export async function collectSiteTransferRows(client, opts) {
       left join st_agg g on g.sk = sk.sk
       left join st_vendor_sk vs on vs.sk = sk.sk
       union all
-      select r.vc,
+      select r.sk, r.vc,
         case when h.sk is not null then 'Partial ACK' else 'Not Sent' end,
         coalesce(wv.d, to_char(current_date, 'YYYY-MM-DD')),
         coalesce(wv.a, 0)::bigint, 1
@@ -626,7 +646,7 @@ export async function collectSiteTransferRows(client, opts) {
       left join st_has_success h on h.sk = r.sk
       left join st_wait_val wv on wv.sk = r.sk
       union all
-      select w.vc,
+      select w.sk, w.vc,
         case when h.sk is not null then 'Partial ACK' else 'Waiting Site Transfer Eligibility' end,
         coalesce(wv.d, to_char(current_date, 'YYYY-MM-DD')),
         coalesce(wv.a, 0)::bigint, 1
@@ -638,9 +658,10 @@ export async function collectSiteTransferRows(client, opts) {
   })
 
   const { rows } = await client.query(`
-    select v, s, d, count(*)::int as n, coalesce(sum(a), 0)::bigint as a
-    from st_out
-    group by 1,2,3
+    select o.v, o.s, o.d, sm.project_type::text as p, count(*)::int as n, coalesce(sum(o.a), 0)::bigint as a
+    from st_out o
+    left join sitelist_mt sm on sm.system_key = o.sk
+    group by 1,2,3,4
   `)
   log(`siteTransfer/total: ${Date.now() - t0} ms, rows=${rows.length}`)
   return rows

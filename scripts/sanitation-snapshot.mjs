@@ -23,6 +23,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { collectSiteTransferRows } from './lib/collect-site-transfer.mjs'
+import { collectPgSharedPipeline } from './lib/collect-pg-pipeline.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 function loadEnvFile(file) {
@@ -80,6 +81,7 @@ const HEAVY_TIMEOUT_MS = Math.max(
   Number(process.env.SANITATION_HEAVY_TIMEOUT_MS) || (QUERY_TIMEOUT_MS < 60_000 ? QUERY_TIMEOUT_MS : 600_000),
 )
 const UNKNOWN_VENDOR = 'UNKNOWN'
+const UNKNOWN_PT = 'UNKNOWN'
 
 /** true = driver pg (paralel, timeout panjang). false = DBX sekuensial. */
 const USE_PG = !!process.env.PMIS_DATABASE_URL
@@ -130,8 +132,12 @@ function loadMigrationSkCte() {
 }
 const MIG_SK_CTE = loadMigrationSkCte()
 // caf_detail.system_key bertipe jsonb array: CAF masuk scope bila salah satu system_key-nya ada di scope (di-unnest sekali, hash join).
-const CAF_SCOPE_CTE = `scope_caf as materialized (select distinct d0.caf_no from caf_detail d0
-    cross join lateral jsonb_array_elements_text(d0.system_key) kk(v) join scope_sk s on s.sk = kk.v)`
+// Ambil 1 project_type deterministik (min) per caf_no agar 1 CAF tetap 1 hitungan.
+const CAF_SCOPE_CTE = `scope_caf as materialized (select d0.caf_no, min(sm.project_type)::text as p from caf_detail d0
+    cross join lateral jsonb_array_elements_text(d0.system_key) kk(v)
+    join scope_sk s on s.sk = kk.v
+    left join sitelist_mt sm on sm.system_key = kk.v
+    group by d0.caf_no)`
 const IN_SK = (col) => `${col} in (select sk from scope_sk)`
 // Scope per BA: punya >=1 PO scope dan tidak punya PO di luar scope. `col` harus ter-qualify (mis. mc.ba_number).
 const BA_SCOPE = (table, col) => `${col} in (select x.ba_number from ${table} x where ${IN_PO('x.po_number')})
@@ -210,7 +216,7 @@ const PATP_BASE_CTE = (withMtSc) => `with tx as materialized (select p.transacti
     mptc_n as materialized (select id, btrim(name) as nm from master_project_type_code),
     msa_n as materialized (select btrim(project_type) pt, btrim(scope_category) sc, fatp, patp from master_scope_acceptance),
     need as materialized (
-      select m.sk, m.v, m.d,
+      select m.sk, m.v, m.d, max(sm.project_type)::text p,
         bool_or(coalesce(msa.fatp, false)) need_fatp,
         bool_or(coalesce(msa.patp, false)) need_patp
       from mps_sk m
@@ -227,13 +233,13 @@ const PATP_BASE_CTE = (withMtSc) => `with tx as materialized (select p.transacti
         on msa.pt = mptc.nm
        and msa.sc = la_sc.scope_category`}
       group by m.sk, m.v, m.d),
-    fatp_need as materialized (select sk, v, d from need where need_fatp),
-    patp_need as materialized (select sk, v, d from need where need_patp),
+    fatp_need as materialized (select sk, v, d, p from need where need_fatp),
+    patp_need as materialized (select sk, v, d, p from need where need_patp),
     latest_patp as materialized (
-      select p.sk, coalesce(fa.an, p.an) an, p.v, p.d, coalesce(fa.st, p.st) st
+      select p.sk, coalesce(fa.an, p.an) an, p.v, p.d, p.p, coalesce(fa.st, p.st) st
       from (
         select distinct on (la.system_key)
-          la.system_key sk, la.acceptance_number an, n.v, n.d, la.status st
+          la.system_key sk, la.acceptance_number an, n.v, n.d, n.p, la.status st
         from list_acceptance la
         join patp_need n on n.sk = la.system_key
         where la.acceptance_number like 'PATP-%'
@@ -247,7 +253,7 @@ const PATP_BASE_CTE = (withMtSc) => `with tx as materialized (select p.transacti
         limit 1) fa on true),
     latest_fatp as materialized (
       select distinct on (la.system_key)
-        la.system_key sk, la.acceptance_number an, n.v, n.d, la.status st
+        la.system_key sk, la.acceptance_number an, n.v, n.d, n.p, la.status st
       from list_acceptance la
       join fatp_need n on n.sk = la.system_key
       where la.acceptance_number like 'FATP-%'
@@ -351,7 +357,7 @@ const PATP_QUERIES = (() => {
   // (ringan: hanya SK di `b`). GI = material, GR Service = service, FA = material+service.
   // Card PATP utama tetap pakai pv (Current Realisation acceptance).
   const funnelTail = `
-    b as materialized (select sk, an, v, d, st from latest_patp where st like 'Acceptance Fully Approved%'),
+    b as materialized (select sk, an, v, d, p, st from latest_patp where st like 'Acceptance Fully Approved%'),
     mps_funnel_val as materialized (
       select sk.system_key sk,
         coalesce(sum(case when not ${IS_SVC('p')} and p.quanty_mapping ~ ${NUM_RE} then p.quanty_mapping::numeric * tp.np end), 0) a_mat,
@@ -433,29 +439,29 @@ const PATP_QUERIES = (() => {
         count(*) filter (where k.ack_status = 'SUCCESS') ok
       from fa f left join fa_ack k on k.interface_id_ref = f.id group by f.sk)`
   const coreSelect = `
-    select 'patp' k, v, s, d, count(*) n, sum(a)::bigint a from (
-      select lp.v, lp.st s, lp.d, coalesce(pv.a, 0) a
-      from latest_patp lp left join pv on pv.sk = lp.sk) y group by 2,3,4
-    union all select 'fatp' k, v, s, d, count(*) n, 0::bigint a from (
-      select lf.v, lf.st s, lf.d from latest_fatp lf) z group by 2,3,4
-    union all select 'fatpScope' k, v, 'Required' s, d, count(*) n, 0::bigint a from fatp_need group by v, d
-    union all select 'patpScope' k, v, 'Required' s, d, count(*) n, coalesce(sum(a), 0)::bigint a from (
-      select n.v, n.d, coalesce(sv.a, 0) a from patp_need n left join scope_val sv on sv.sk = n.sk) z group by v, d`
+    select 'patp' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
+      select lp.v, lp.st s, lp.d, lp.p, coalesce(pv.a, 0) a
+      from latest_patp lp left join pv on pv.sk = lp.sk) y group by 2,3,4,5
+    union all select 'fatp' k, v, s, d, p, count(*) n, 0::bigint a from (
+      select lf.v, lf.st s, lf.d, lf.p from latest_fatp lf) z group by 2,3,4,5
+    union all select 'fatpScope' k, v, 'Required' s, d, p, count(*) n, 0::bigint a from fatp_need group by v, d, p
+    union all select 'patpScope' k, v, 'Required' s, d, p, count(*) n, coalesce(sum(a), 0)::bigint a from (
+      select n.v, n.d, n.p, coalesce(sv.a, 0) a from patp_need n left join scope_val sv on sv.sk = n.sk) z group by v, d, p`
   const funnelSelect = `
-    select 'patpGi' k, v, s, d, count(*) n, sum(a)::bigint a from (
-      select b.v, b.d, coalesce(mv.a_mat, 0) a, ${FUNNEL_STATUS} s
-      from b left join mps_funnel_val mv on mv.sk = b.sk left join gi_agg g on g.sk = b.sk) x group by 2,3,4
-    union all select 'patpGr' k, v, s, d, count(*) n, sum(a)::bigint a from (
-      select b.v, b.d, coalesce(mv.a_svc, 0) a, ${FUNNEL_STATUS} s
-      from b left join mps_funnel_val mv on mv.sk = b.sk left join gr_agg g on g.sk = b.sk) x group by 2,3,4
-    union all select 'patpFa' k, v, s, d, count(*) n, sum(a)::bigint a from (
-      select b.v, b.d, coalesce(mv.a_all, 0) a, ${FUNNEL_STATUS} s
-      from b left join mps_funnel_val mv on mv.sk = b.sk left join fl g on g.sk = b.sk) x group by 2,3,4`
+    select 'patpGi' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
+      select b.v, b.d, b.p, coalesce(mv.a_mat, 0) a, ${FUNNEL_STATUS} s
+      from b left join mps_funnel_val mv on mv.sk = b.sk left join gi_agg g on g.sk = b.sk) x group by 2,3,4,5
+    union all select 'patpGr' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
+      select b.v, b.d, b.p, coalesce(mv.a_svc, 0) a, ${FUNNEL_STATUS} s
+      from b left join mps_funnel_val mv on mv.sk = b.sk left join gr_agg g on g.sk = b.sk) x group by 2,3,4,5
+    union all select 'patpFa' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
+      select b.v, b.d, b.p, coalesce(mv.a_all, 0) a, ${FUNNEL_STATUS} s
+      from b left join mps_funnel_val mv on mv.sk = b.sk left join fl g on g.sk = b.sk) x group by 2,3,4,5`
   // Query ringan of-Y saja (jalan di DBX meski patpAll di-skip).
   // Pakai withMtSc=true agar universe of-Y sama dengan jalur pg (~100rb; include Reserved via sitelist_mt).
   const patpScopeVal = `${PATP_BASE_CTE(true)},${scopeVal}
-    select v, 'Required' s, d, count(*) n, coalesce(sum(a), 0)::bigint a from (
-      select n.v, n.d, coalesce(sv.a, 0) a from patp_need n left join scope_val sv on sv.sk = n.sk) z group by v, d`
+    select v, 'Required' s, d, p, count(*) n, coalesce(sum(a), 0)::bigint a from (
+      select n.v, n.d, n.p, coalesce(sv.a, 0) a from patp_need n left join scope_val sv on sv.sk = n.sk) z group by v, d, p`
   // Core vs funnel dipisah (PG + DBX): monolit patpAll sering >5 mnt + timeout saat
   // berebut CPU dengan fusion/cac. Data sama — digabung di part() setelah query.
   return {
@@ -500,28 +506,31 @@ const MPS_UNIVERSE_CTE = `mtx as materialized (select p.transaction_id, max(p.up
  * angka besar card = tagging ∩ ACK Success, anomali tetap terlihat.
  * GREEN: map PO+line → system key (task tidak membawa system_key).
  */
-const NETGEAR_TAGGING_WITH_MPS_ACK = (type) => `with ${MPS_UNIVERSE_CTE},
+const NETGEAR_TAGGING_SQL = (type, uniTable = null) => {
+  const uniRef = uniTable || 'uni'
+  const poCheck = uniTable ? `t.po_number in (select po from t_scope_po)` : IN_PO('t.po_number')
+  return `with ${uniTable ? '' : `${MPS_UNIVERSE_CTE},`}
     ${type === 'GREEN'
   ? `task as materialized (
       select distinct on (coalesce(t.task_id,''), coalesce(t.activity_counter,''))
         t.po_number po, t.po_line_item li, coalesce(nullif(t.task_status_normalized,''), 'Unknown') st,
         coalesce(t.task_last_update, t.received_at, t.task_date::timestamptz) ts
       from netgear_task_tagging t
-      where t.task_type = 'GREEN' and t.po_number is not null and t.po_number <> '' and ${IN_PO('t.po_number')}
+      where t.task_type = 'GREEN' and t.po_number is not null and t.po_number <> '' and ${poCheck}
       order by coalesce(t.task_id,''), coalesce(t.activity_counter,''),
         coalesce(t.task_last_update, t.received_at, t.task_date::timestamptz) desc nulls last, t.id desc),
     latest as materialized (
       select mp.system_key sk, k.st, k.ts
       from task k
       join (select distinct po, material_line_item, system_key from mapping_systemkey_po
-            where system_key in (select sk from uni)) mp
+            where system_key in (select sk from ${uniRef})) mp
         on mp.po = k.po and mp.material_line_item = k.li)`
   : `latest as materialized (
       select distinct on (t.system_key, coalesce(t.task_id,''))
         t.system_key sk, coalesce(nullif(t.task_status_normalized,''), 'Unknown') st,
         coalesce(t.task_last_update, t.received_at, t.task_date::timestamptz) ts
       from netgear_task_tagging t
-      where t.task_type = '${type}' and t.system_key in (select sk from uni)
+      where t.task_type = '${type}' and t.system_key in (select sk from ${uniRef})
       order by t.system_key, coalesce(t.task_id,''),
         coalesce(t.task_last_update, t.received_at, t.task_date::timestamptz) desc nulls last, t.id desc)`},
     per_sk as materialized (
@@ -541,8 +550,8 @@ const NETGEAR_TAGGING_WITH_MPS_ACK = (type) => `with ${MPS_UNIVERSE_CTE},
         count(*) filter (where lower(coalesce(ack_status,'')) in ('true','t','1','success')) ok,
         count(*) filter (where lower(coalesce(ack_status,'')) in ('false','f','0','error')) err
       from exp_latest group by sk)
-    select v, s, d, count(*) n from (
-      select coalesce(u.vc, ${VENDOR_BY_SYSTEM_KEY('g.sk')}) v, ${DT('g.ts')} d,
+    select v, s, d, p, count(*) n from (
+      select coalesce(u.vc, ${VENDOR_BY_SYSTEM_KEY('g.sk')}) v, ${DT('g.ts')} d, sm.project_type::text p,
         case
           when e.sk is null then 'Anomaly: ${type} without MPS export'
           when e.err > 0 then 'Anomaly: ${type} without MPS ACK Success (ACK Error)'
@@ -550,8 +559,11 @@ const NETGEAR_TAGGING_WITH_MPS_ACK = (type) => `with ${MPS_UNIVERSE_CTE},
           else 'Anomaly: ${type} without MPS ACK Success (Waiting ACK MPS)'
         end s
       from per_sk g
-      join uni u on u.sk = g.sk
-      left join exp_agg e on e.sk = g.sk) x group by 1,2,3`
+      join ${uniRef} u on u.sk = g.sk
+      left join exp_agg e on e.sk = g.sk
+      left join sitelist_mt sm on sm.system_key = g.sk) x group by 1,2,3,4`
+}
+const NETGEAR_TAGGING_WITH_MPS_ACK = (type) => NETGEAR_TAGGING_SQL(type, null)
 
 const Q = {
   // Hanya system key yang SUDAH punya MPS (set sama dengan card MPS); yang belum punya MPS tidak dihitung.
@@ -578,10 +590,14 @@ const Q = {
               select 1 from regexp_split_to_table(coalesce(b.po_number, ''), '\\s*,\\s*') as x(po)
               where nullif(btrim(x.po), '') in (select po from scope_po))) z
         where rn = 1),
-      from_mt_bf as materialized (
+      no_module as materialized (
         select m.system_key as sk
         from mpssk m
-        join sitelist_mt sm on sm.system_key = m.system_key
+        where not exists (select 1 from from_module fm where fm.sk = m.system_key)),
+      from_mt_bf as materialized (
+        select m.sk
+        from no_module m
+        join sitelist_mt sm on sm.system_key = m.sk
         where exists (
           select 1
           from jsonb_array_elements(
@@ -601,13 +617,14 @@ const Q = {
           ${DT('max(coalesce(p.update_time, p.create_time))')} as d
         from from_mt_bf bf
         join mapping_systemkey_po p on p.system_key = bf.sk
-        where not exists (select 1 from from_module fm where fm.sk = bf.sk)
         group by bf.sk),
       merged as (
         select sk, baseline_id, v, s, d from from_module
         union all
         select sk, baseline_id, v, s, d from mt_only)
-    select v, s, d, count(*) n, count(distinct baseline_id) x from merged group by 1,2,3`,
+    select m.v, m.s, m.d, sm.project_type::text p, count(*) n, count(distinct m.baseline_id) x
+    from merged m left join sitelist_mt sm on sm.system_key = m.sk
+    group by 1,2,3,4`,
 
   // Modified = max(mapping_systemkey_po.update_time) per transaksi (kolom Modified Date list MPS PMIS), fallback created_date.
   // Transaksi yang punya PO legacy dikeluarkan.
@@ -632,12 +649,13 @@ const Q = {
             and upper(trim(coalesce(t.currency,''))) = 'IDR' and t.net_price ~ ${NUM_RE}
           order by t.created_at desc, t.id desc limit 1) tp on true
         where p.quanty_mapping ~ ${NUM_RE} group by 1,2)
-    select m.vc v, coalesce(ms.name, 'Status ' || b.status_approval) s, m.d d, count(*) n,
+    select m.vc v, coalesce(ms.name, 'Status ' || b.status_approval) s, m.d d, sm.project_type::text p, count(*) n,
       coalesce(sum(val.a), 0)::bigint a, coalesce(sum(val.a_svc), 0)::bigint a_svc
     from val join b on b.mps_transaction_id = val.transaction_id
     join m on m.mps_transaction_id = val.transaction_id
     left join mps_status ms on ms.id = b.status_approval
-    group by 1,2,3`,
+    left join sitelist_mt sm on sm.system_key = val.system_key
+    group by 1,2,3,4`,
 
   // Penyebut "of Y" card MATC: system key dengan >= 1 line material (service only tidak dihitung),
   // termasuk Reserved/Ready yang belum punya transaksi MPS (selaras total MPS gabungan di UI).
@@ -649,18 +667,19 @@ const Q = {
       b as (select distinct on (t.mps_transaction_id) t.mps_transaction_id, t.status_approval
         from mps_transaction t join m using (mps_transaction_id) order by t.mps_transaction_id, t.id desc),
       tx_mat as (
-        select m.vc v, coalesce(ms.name, 'Status ' || b.status_approval) s, m.d d, count(*) n,
+        select m.vc v, coalesce(ms.name, 'Status ' || b.status_approval) s, m.d d, sm.project_type::text p, count(*) n,
           coalesce(sum(val.a), 0)::bigint a
         from val join b on b.mps_transaction_id = val.transaction_id
         join m on m.mps_transaction_id = val.transaction_id
         left join mps_status ms on ms.id = b.status_approval
+        left join sitelist_mt sm on sm.system_key = val.system_key
         where val.nm > 0
-        group by 1,2,3),
+        group by 1,2,3,4),
       txsk as materialized (select distinct system_key from mapping_systemkey_po
         where transaction_id is not null and transaction_id <> '' and system_key is not null),
       res_mat as (
-        select v, 'Reserved/Ready' s, d, count(*) n, coalesce(sum(a), 0)::bigint a from (
-          select max(nullif(p.vendor_code,'')) v, ${DT('max(coalesce(p.update_time, p.create_time))')} d,
+        select x.v, 'Reserved/Ready' s, x.d, sm.project_type::text p, count(*) n, coalesce(sum(x.a), 0)::bigint a from (
+          select p.system_key sk, max(nullif(p.vendor_code,'')) v, ${DT('max(coalesce(p.update_time, p.create_time))')} d,
             sum(case when not ${IS_SVC('p')} and p.quanty_mapping ~ ${NUM_RE} then p.quanty_mapping::numeric * tp.np end) a
           from mapping_systemkey_po p
           left join lateral (select t.net_price::numeric np from transaction_po t where t.po_number = p.po and t.line_subline = p.material_line_item
@@ -670,7 +689,8 @@ const Q = {
             and not exists (select 1 from txsk where txsk.system_key = p.system_key)
           group by p.system_key
           having count(*) filter (where not ${IS_SVC('p')}) > 0) x
-        group by 1,3)
+        left join sitelist_mt sm on sm.system_key = x.sk
+        group by 1,3,4)
     select * from tx_mat
     union all
     select * from res_mat`,
@@ -860,14 +880,15 @@ const Q = {
       left join has_success hs on hs.sk = w.sk
       left join wait_val wv on wv.sk = w.sk
     )
-    select v, st as s, d, count(*) n, coalesce(sum(a), 0)::bigint a from u group by 1,2,3`,
+    select u.v, u.st as s, u.d, sm.project_type::text p, count(*) n, coalesce(sum(u.a), 0)::bigint a
+    from u left join sitelist_mt sm on sm.system_key = u.sk group by 1,2,3,4`,
 
   // Reserved/Ready: 1 system key = 1 baris (unik global). System key yang sudah punya transaksi MPS dikeluarkan.
   // Rp = sum(quanty_mapping x net_price PO terbaru, IDR) semua line; a_svc = service lines only (untuk of-Y CAC).
   mpsReserved: `with txsk as materialized (select distinct system_key from mapping_systemkey_po
       where transaction_id is not null and transaction_id <> '' and system_key is not null)
-    select v, 'Reserved/Ready' s, d, count(*) n, coalesce(sum(a), 0)::bigint a, coalesce(sum(a_svc), 0)::bigint a_svc from (
-      select max(nullif(p.vendor_code,'')) v, ${DT('max(coalesce(p.update_time, p.create_time))')} d,
+    select x.v, 'Reserved/Ready' s, x.d, sm.project_type::text p, count(*) n, coalesce(sum(x.a), 0)::bigint a, coalesce(sum(x.a_svc), 0)::bigint a_svc from (
+      select p.system_key sk, max(nullif(p.vendor_code,'')) v, ${DT('max(coalesce(p.update_time, p.create_time))')} d,
         sum(case when p.quanty_mapping ~ ${NUM_RE} then p.quanty_mapping::numeric * tp.np end) a,
         sum(case when ${IS_SVC('p')} and p.quanty_mapping ~ ${NUM_RE} then p.quanty_mapping::numeric * tp.np end) a_svc
       from mapping_systemkey_po p
@@ -876,14 +897,17 @@ const Q = {
             order by t.created_at desc, t.id desc limit 1) tp on true
       where p.status_id in (1,2) and ${IN_PO('p.po')} and p.system_key is not null and p.system_key <> ''
         and not exists (select 1 from txsk where txsk.system_key = p.system_key)
-      group by p.system_key) x group by 1,3`,
+      group by p.system_key) x
+    left join sitelist_mt sm on sm.system_key = x.sk
+    group by 1,3,4`,
 
-  matc: `select v, s, d, count(*) n, sum(a)::bigint a from (
+  matc: `select v, s, d, p, count(*) n, sum(a)::bigint a from (
       select ${VENDOR_BY_SYSTEM_KEY('m.sk')} v,
         case m.wf when 'completed' then 'Fully Approved' when 'in_progress' then 'In Progress'
           when 'rejected' then 'Rejected' else 'No Workflow' end s,
-        m.d d, m.a a
-      from (${MATC_SK}) m) x group by 1,2,3`,
+        m.d d, sm.project_type::text p, m.a a
+      from (${MATC_SK}) m
+      left join sitelist_mt sm on sm.system_key = m.sk) x group by 1,2,3,4`,
 
   // GR Material (INTINV-005): basis = unique SK Fully Approved (prioritas workflow).
   // Match material files across ALL completed BAs for that SK (bukan BA terbaru saja); ACK digabung per SK.
@@ -918,11 +942,11 @@ const Q = {
         count(*) filter (where k.ack_status = 'ERROR') err
       from lines l left join ack k on k.interface_id_ref = l.id
       group by l.sk)
-    select v, s, d, count(*) n, sum(a)::bigint a from (
-      select ${VENDOR_BY_SYSTEM_KEY('f.sk')} v, f.d d, f.a a,
+    select v, s, d, p, count(*) n, sum(a)::bigint a from (
+      select ${VENDOR_BY_SYSTEM_KEY('f.sk')} v, f.d d, sm.project_type::text p, f.a a,
         case when g.sk is null then 'Not Sent' when g.err > 0 then 'ACK Error'
              when g.ok = g.lines then 'ACK Success' when g.sent > 0 then 'Waiting ACK' else 'Not Sent' end s
-      from fa f left join g on g.sk = f.sk) x group by 1,2,3`,
+      from fa f left join g on g.sk = f.sk left join sitelist_mt sm on sm.system_key = f.sk) x group by 1,2,3,4`,
 
   // PATP: di pg = 1 query monolit (need CTE sekali). Di DBX default di-skip (lihat SKIP_PATP_ON_DBX).
   ...PATP_QUERIES,
@@ -997,10 +1021,11 @@ const Q = {
       join tp on tp.po_number = mp.po and tp.line_subline = mp.material_line_item
       group by d.sk),
     latest_cac as materialized (
-      select s.sk, s.v, s.d, coalesce(sv.a, 0) a, s.wf
+      select s.sk, s.v, s.d, sm.project_type::text p, coalesce(sv.a, 0) a, s.wf
       from sk_status s
-      left join sk_val sv on sv.sk = s.sk),
-    b as materialized (select sk, v, d, a from latest_cac where wf = 'completed'),
+      left join sk_val sv on sv.sk = s.sk
+      left join sitelist_mt sm on sm.system_key = s.sk),
+    b as materialized (select sk, v, d, p, a from latest_cac where wf = 'completed'),
     ba_done as materialized (
       select distinct bsa.ba
       from ba_sk_all bsa
@@ -1066,14 +1091,14 @@ const Q = {
       join ba_sk bs on bs.ba = f.ba
       left join fa_ack k on k.interface_id_ref = f.id
       group by bs.sk)
-    select 'cac' k, v, s, d, count(*) n, sum(a)::bigint a from (
-      select v, ${WF_LABEL} s, d, a from latest_cac) x group by 2,3,4
-    union all select 'cacGr' k, v, s, d, count(*) n, sum(a)::bigint a from (
-      select b.v, b.d, b.a, ${FUNNEL_STATUS} s
-      from b left join gr_agg g on g.sk = b.sk) y group by 2,3,4
-    union all select 'cacFa' k, v, s, d, count(*) n, sum(a)::bigint a from (
-      select b.v, b.d, b.a, ${FUNNEL_STATUS} s
-      from b left join fa_agg g on g.sk = b.sk) z group by 2,3,4`,
+    select 'cac' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
+      select v, ${WF_LABEL} s, d, p, a from latest_cac) x group by 2,3,4,5
+    union all select 'cacGr' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
+      select b.v, b.d, b.p, b.a, ${FUNNEL_STATUS} s
+      from b left join gr_agg g on g.sk = b.sk) y group by 2,3,4,5
+    union all select 'cacFa' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
+      select b.v, b.d, b.p, b.a, ${FUNNEL_STATUS} s
+      from b left join fa_agg g on g.sk = b.sk) z group by 2,3,4,5`,
 
   // Page 2 fusionFa + fusionGr: 1 query (CTE universe PATP∪CAC sekali).
   // Data identik query terpisah sebelumnya — hemat ~1× PATP_BASE + CAC di full run.
@@ -1104,11 +1129,12 @@ const Q = {
       group by b.sk
       having bool_or(w.wf = 'completed')),
     u as materialized (
-      select sk, max(v) v, max(d) d from (
+      select x.sk, max(x.v) v, max(x.d) d, max(sm.project_type)::text p from (
         select sk, v, d from patp_b
         union all
         select sk, v, d from cac_b) x
-      group by sk),
+      left join sitelist_mt sm on sm.system_key = x.sk
+      group by x.sk),
     mps_val as materialized (
       select sk.system_key sk,
         coalesce(sum(case when ${IS_SVC('p')} and p.quanty_mapping ~ ${NUM_RE} then p.quanty_mapping::numeric * tp.np end), 0) a_svc,
@@ -1230,7 +1256,7 @@ const Q = {
       group by f.sk),
     -- Not Sent GR Service: satu alasan per system key (prioritas scheduler).
     ns as materialized (
-      select u.sk, u.v, u.d, coalesce(mv.a_svc, 0) a
+      select u.sk, u.v, u.d, u.p, coalesce(mv.a_svc, 0) a
       from u
       left join mps_val mv on mv.sk = u.sk
       where not exists (select 1 from g_gr g where g.sk = u.sk)),
@@ -1270,7 +1296,7 @@ const Q = {
           select 1 from oracle_fusion_intinv_006_ack a
           where a.interface_id_ref = i.id and a.ack_status = 'SUCCESS')),
     ns_reason as materialized (
-      select ns.sk, ns.v, ns.d, ns.a,
+      select ns.sk, ns.v, ns.d, ns.p, ns.a,
         case
           when not coalesce(l.has_svc, false) then 'No service line'
           when coalesce(l.has_out_po, false) then 'Non-Fusion PO'
@@ -1288,18 +1314,18 @@ const Q = {
       from ns
       left join ns_line l on l.sk = ns.sk
       left join ns_mps_fa mf on mf.sk = ns.sk)
-    select 'fusionGr' k, v, s, d, count(*) n, sum(a)::bigint a from (
-      select u.v, u.d, coalesce(mv.a_svc, 0) a, ${FUNNEL_STATUS} s
+    select 'fusionGr' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
+      select u.v, u.d, u.p, coalesce(mv.a_svc, 0) a, ${FUNNEL_STATUS} s
       from u
       left join mps_val mv on mv.sk = u.sk
-      left join g_gr g on g.sk = u.sk) x group by 2,3,4
-    union all select 'fusionFa' k, v, s, d, count(*) n, sum(a)::bigint a from (
-      select u.v, u.d, coalesce(mv.a_all, 0) a, ${FUNNEL_STATUS} s
+      left join g_gr g on g.sk = u.sk) x group by 2,3,4,5
+    union all select 'fusionFa' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
+      select u.v, u.d, u.p, coalesce(mv.a_all, 0) a, ${FUNNEL_STATUS} s
       from u
       left join mps_val mv on mv.sk = u.sk
-      left join g_fa g on g.sk = u.sk) y group by 2,3,4
-    union all select 'fusionGrNotSent' k, v, s, d, count(*) n, sum(a)::bigint a from (
-      select v, s, d, a from ns_reason) z group by 2,3,4`,
+      left join g_fa g on g.sk = u.sk) y group by 2,3,4,5
+    union all select 'fusionGrNotSent' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
+      select v, s, d, p, a from ns_reason) z group by 2,3,4,5`,
 
   // 1 system key = 1 hitungan; status approval SK pada endorsement TERBARU.
   endorsement: `with e as materialized (
@@ -1317,29 +1343,30 @@ const Q = {
       left join endorsement_history_approval h
         on h.system_key = e.sk and h.created_at >= e.c - interval '1 minute'
       order by e.sk, h.created_at desc nulls last, h.id desc)
-    select v,
-      case when approval_value = 'ENDORSE_APPROVED' then 'Fully Approved'
-           when approval_value = 'REJECTED' then 'Rejected'
+    select l.v,
+      case when l.approval_value = 'ENDORSE_APPROVED' then 'Fully Approved'
+           when l.approval_value = 'REJECTED' then 'Rejected'
            else 'Waiting Approval' end s,
-      d, count(*) n
-    from l group by 1,2,3`,
+      l.d, sm.project_type::text p, count(*) n
+    from l left join sitelist_mt sm on sm.system_key = l.sk group by 1,2,3,4`,
 
-  caf: `with ${CAF_SCOPE_CTE} select nullif(d.vendor_code,'') v, coalesce(cs.label, 'Status ' || d.status) s, ${DT('coalesce(d.modified_date, d.created_date)')} dt, count(distinct d.caf_no) n
-    from caf_detail d left join caf_status cs on cs.status_id = d.status
-    where d.caf_no in (select caf_no from scope_caf) group by 1,2,3`,
+  caf: `with ${CAF_SCOPE_CTE} select nullif(d.vendor_code,'') v, coalesce(cs.label, 'Status ' || d.status) s, ${DT('coalesce(d.modified_date, d.created_date)')} dt, sc.p, count(distinct d.caf_no) n
+    from caf_detail d join scope_caf sc on sc.caf_no = d.caf_no left join caf_status cs on cs.status_id = d.status
+    group by 1,2,3,4`,
 
   // Backlog CAF menunggu implementasi. d = modified terakhir per CAF supaya filter tanggal ikut berlaku.
-  cafAction: `with ${CAF_SCOPE_CTE} select v, s, d, count(*) n from (
-      select nullif(vendor_code,'') v, 'Approve Waiting Implementation' s, ${DT('max(coalesce(modified_date, created_date))')} d
-      from caf_detail where status = 12 and caf_no in (select caf_no from scope_caf) group by caf_no, 1) x group by 1,2,3`,
+  cafAction: `with ${CAF_SCOPE_CTE} select v, s, d, p, count(*) n from (
+      select nullif(cd.vendor_code,'') v, 'Approve Waiting Implementation' s, ${DT('max(coalesce(cd.modified_date, cd.created_date))')} d, sc.p
+      from caf_detail cd join scope_caf sc on sc.caf_no = cd.caf_no where cd.status = 12 group by cd.caf_no, 1, 4) x group by 1,2,3,4`,
 
-  cr: `select v, s, dt, count(*) n from (
-      select ${VENDOR_BY_SYSTEM_KEY('d.sk')} v, d.dt,
+  cr: `select v, s, dt, p, count(*) n from (
+      select ${VENDOR_BY_SYSTEM_KEY('d.sk')} v, d.dt, sm.project_type::text p,
         (select h.cr_status from cr_history h where h.cr_number = d.cr_number
           order by h.cr_version desc, h.date_status desc nulls last, h.created_date desc nulls last limit 1) s
       from (select c.cr_number, max(c.system_key) sk,
               ${DT('coalesce((select max(h.date_status) from cr_history h where h.cr_number = c.cr_number), max(c.created_date))')} dt
-            from cr_document c where c.cr_type = 'Relocation' and ${IN_PO('c.po_number')} group by c.cr_number) d) x group by 1,2,3`,
+            from cr_document c where c.cr_type = 'Relocation' and ${IN_PO('c.po_number')} group by c.cr_number) d
+      left join sitelist_mt sm on sm.system_key = d.sk) x group by 1,2,3,4`,
 
   // Page 2 MPS Approved (+ ACK outcomes): netgear_mps_approved_rows + upload file_name.
   // Backfill (file_name ilike 'backfill%') BUKAN Sent — status "Backfill (no ACK expected)".
@@ -1397,7 +1424,8 @@ const Q = {
         left join agg_bf b on b.sk = f.sk)`
     return {
       netgearMpsApproved: `with ${base}
-    select v, s, d, count(*) n from st group by 1,2,3`,
+    select st.v, st.s, st.d, sm.project_type::text p, count(*) n
+    from st left join sitelist_mt sm on sm.system_key = st.sk group by 1,2,3,4`,
     }
   })(),
 
@@ -1592,15 +1620,16 @@ function toRows(rows, { normalize = true } = {}) {
     const v = r.v || UNKNOWN_VENDOR
     const s = normalize ? normalizeStatus(r.s) : r.s
     const d = r.d || r.dt || null
-    const key = `${v}\u0000${s}\u0000${d}`
-    const cur = agg.get(key) || { v, s, d, t: toneOf(s), n: 0, x: 0, a: 0, hasA: false }
+    const p = r.p ? String(r.p) : UNKNOWN_PT
+    const key = `${v}\u0000${s}\u0000${d}\u0000${p}`
+    const cur = agg.get(key) || { v, s, d, p, t: toneOf(s), n: 0, x: 0, a: 0, hasA: false }
     cur.n += n(r.n)
     cur.x += n(r.x)
     if (r.a !== undefined) { cur.a += n(r.a); cur.hasA = true }
     agg.set(key, cur)
   }
   return [...agg.values()].map((r) => {
-    const o = r.x ? { v: r.v, s: r.s, d: r.d, t: r.t, n: r.n, x: r.x } : { v: r.v, s: r.s, d: r.d, t: r.t, n: r.n }
+    const o = r.x ? { v: r.v, s: r.s, d: r.d, p: r.p, t: r.t, n: r.n, x: r.x } : { v: r.v, s: r.s, d: r.d, p: r.p, t: r.t, n: r.n }
     if (r.hasA) o.a = r.a
     return o
   })
@@ -1669,17 +1698,27 @@ async function main() {
       'patpScopeVal', 'netgearTaggingMos', 'netgearTaggingGreen', 'netgearMpsApproved',
     ])
     // Perkiraan durasi menurun (dari log nyata) untuk urutan start job berat.
-    const HEAVY_ORDER = ['fusionAll', 'patpFunnel', 'patpAll', 'baseline', 'cacAll', 'siteTransfer', 'netgearTaggingGreen', 'netgearTaggingMos', 'netgearMpsApproved', 'endorsement']
+    const HEAVY_ORDER = ['siteTransfer', 'fusionAll', 'patpFunnel', 'patpAll', 'netgearTaggingGreen', 'cacAll', 'netgearMpsApproved', 'netgearTaggingMos', 'baseline', 'endorsement']
     // PG full run: patpScope sudah di patpAll — skip patpScopeVal agar tidak dobel PATP_BASE.
     const skipScopeVal = USE_PG && !onlySet
     const lightLimit = Math.max(1, Number(process.env.SANITATION_PG_CONCURRENCY) || 4)
-    const heavyLimit = Math.max(1, Number(process.env.SANITATION_PG_HEAVY_CONCURRENCY) || 2)
+    const heavyLimit = Math.max(1, Number(process.env.SANITATION_PG_HEAVY_CONCURRENCY) || 3)
+    const PG_SHARED_MODULES = new Set([
+      'mps', 'mpsReserved', 'mpsMaterial', 'baseline', 'matc', 'matcGr',
+      'patpAll', 'patpFunnel', 'cacAll', 'fusionAll',
+    ])
+    const usePgPipeline = Boolean(
+      USE_PG && !onlySet && !SCOPE_LIMIT && runner.supportsTemp && typeof runner.withClient === 'function',
+    )
     if (VERBOSE && runner.parallel) {
-      console.error(`[sanitation] pg light=${lightLimit} heavy=${heavyLimit}, heavy timeout=${HEAVY_TIMEOUT_MS}ms`)
+      console.error(
+        `[sanitation] pg light=${lightLimit} heavy=${heavyLimit}, heavy timeout=${HEAVY_TIMEOUT_MS}ms${usePgPipeline ? ' (shared temp pipeline)' : ''}`,
+      )
     }
     const lightJobs = []
     const heavyJobs = []
     for (const [name, rawSql] of Object.entries(Q)) {
+      if (usePgPipeline && PG_SHARED_MODULES.has(name)) continue
       if (onlySet && !onlySet.has(name)) {
         raw[name] = []
         timings[name] = 0
@@ -1741,9 +1780,37 @@ async function main() {
     const heavyRank = (n) => { const i = HEAVY_ORDER.indexOf(n); return i < 0 ? HEAVY_ORDER.length : i }
     heavyJobs.sort((a, b) => heavyRank(a.name) - heavyRank(b.name))
     if (runner.parallel) {
-      // Ringan dan berat jalan bersamaan (tidak menunggu wave ringan selesai dulu).
+      const sharedTrack = usePgPipeline
+        ? (async () => {
+            try {
+              await runner.withClient(
+                (client) => collectPgSharedPipeline(client, {
+                  dt: DT,
+                  numRe: NUM_RE,
+                  isSvc: IS_SVC,
+                  wfLabel: WF_LABEL,
+                  wfLatest: WF_LATEST,
+                  vendorBySk: VENDOR_BY_SYSTEM_KEY,
+                  baScope: BA_SCOPE,
+                  funnelStatus: FUNNEL_STATUS,
+                  raw,
+                  timings,
+                  log: VERBOSE ? (msg) => console.error(`[sanitation] ${msg}`) : undefined,
+                }),
+                { timeoutMs: HEAVY_TIMEOUT_MS },
+              )
+            } catch (e) {
+              for (const m of PG_SHARED_MODULES) {
+                if (!raw[m]) { failed.push(m); raw[m] = [] }
+              }
+              console.error(`[sanitation] pg_pipeline: GAGAL — ${e.message}`)
+            }
+          })()
+        : null
+      // Ringan, berat, dan shared temp pipeline jalan bersamaan.
       await Promise.all([
-        lightJobs.length ? runWithConcurrency(lightJobs.map((j) => j.job), lightLimit) : null,
+        sharedTrack,
+        lightJobs.length ? runWithConcurrency(lightJobs.map((j) => j.job), usePgPipeline ? Math.min(3, lightLimit) : lightLimit) : null,
         heavyJobs.length ? runWithConcurrency(heavyJobs.map((j) => j.job), heavyLimit) : null,
       ])
     } else {
@@ -1770,12 +1837,28 @@ async function main() {
       ? `select code, trim(name) as vname from master_vendor where code in (${codes.map((c) => `'${String(c).replace(/'/g, "''")}'`).join(',')})`
       : null
     if (vendorSql) assertReadOnly(vendorSql)
-    try {
-      raw.vendors = vendorSql ? await runner.rows(vendorSql) : []
-    } catch (e) {
-      console.error(`[sanitation] vendors: GAGAL — ${e.message}`)
-      raw.vendors = []
-    }
+    const ptSql = 'select id::text as id, trim(name) as name from master_project_type_code'
+    assertReadOnly(ptSql)
+    const [vendorsRes, ptRes] = await Promise.all([
+      (async () => {
+        try {
+          return vendorSql ? await runner.rows(vendorSql) : []
+        } catch (e) {
+          console.error(`[sanitation] vendors: GAGAL — ${e.message}`)
+          return []
+        }
+      })(),
+      (async () => {
+        try {
+          return await runner.rows(ptSql)
+        } catch (e) {
+          console.error(`[sanitation] projectTypes: GAGAL — ${e.message}`)
+          return []
+        }
+      })(),
+    ])
+    raw.vendors = vendorsRes
+    raw.projectTypes = ptRes
     timings.vendors = Date.now() - t0
   } finally {
     await runner.close()
@@ -1862,6 +1945,12 @@ async function main() {
     }
   }
 
+  const ptNameById = new Map((raw.projectTypes || []).filter((r) => r.name).map((r) => [String(r.id), r.name]))
+  const usedPts = new Set(Object.values(modules).flat().map((r) => r.p).filter(Boolean))
+  const projectTypes = [...usedPts]
+    .map((id) => ({ id, name: id === UNKNOWN_PT ? 'Unknown' : ptNameById.get(id) || id }))
+    .sort((a, b) => (a.id === UNKNOWN_PT ? 1 : b.id === UNKNOWN_PT ? -1 : a.name.localeCompare(b.name)))
+
   const earliest = Object.values(modules).flat().map((r) => r.d).filter(Boolean).sort()[0] || null
   const payload = {
     version: 3,
@@ -1873,6 +1962,7 @@ async function main() {
     timings,
     failedQueries: failed.length ? failed : undefined,
     vendors,
+    projectTypes,
     modules,
   }
 

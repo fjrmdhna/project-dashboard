@@ -4,7 +4,7 @@ import { Suspense } from 'react'
 import { ModuleCard, fmt, type ModuleCardTone } from '@/components/sanitation/ModuleCard'
 import { SanitationShell } from '@/components/sanitation/SanitationShell'
 import { StatusBreakdown } from '@/components/sanitation/StatusBreakdown'
-import { aggregate, aggregateCombined, formatIdr } from '@/lib/sanitation-report/aggregate'
+import { aggregate, aggregateCombined, formatIdr, type ExtraFilters } from '@/lib/sanitation-report/aggregate'
 import { MPS_CARD_HINT } from '@/lib/sanitation-report/hints'
 import type { ModuleKey, Row, SanitationSnapshot } from '@/lib/sanitation-report/types'
 import { useSanitationReport } from '@/lib/sanitation-report/useSanitationReport'
@@ -150,6 +150,7 @@ function Section({
   snap,
   vendorSet,
   range,
+  extraFilters,
 }: {
   title: string
   subtitle: string
@@ -158,6 +159,7 @@ function Section({
   snap: SanitationSnapshot
   vendorSet: Set<string>
   range: { from?: string; to?: string }
+  extraFilters: ExtraFilters
 }) {
   return (
     <section aria-label={title} className="flex shrink-0 flex-col gap-1 lg:min-h-0 lg:flex-1">
@@ -169,7 +171,7 @@ function Section({
         {cards.map((c) => {
           if (c.key === 'mps') {
             // Same as Page 1: MPS transactions + Reserved/Ready, with Rp.
-            const m = aggregateCombined([snap.modules.mps, snap.modules.mpsReserved], vendorSet, range)
+            const m = aggregateCombined([snap.modules.mps, snap.modules.mpsReserved], vendorSet, range, extraFilters)
             return (
               <ModuleCard
                 key={c.key}
@@ -186,8 +188,8 @@ function Section({
             )
           }
           if (c.key === 'netgearTaggingMos' || c.key === 'netgearTaggingGreen') {
-            const tag = aggregate(rowsOf(snap, c.key), vendorSet, range)
-            const ackSuccessOf = aggregate(rowsOf(snap, 'netgearMpsApproved'), vendorSet, range).statuses.find(
+            const tag = aggregate(rowsOf(snap, c.key), vendorSet, range, extraFilters)
+            const ackSuccessOf = aggregate(rowsOf(snap, 'netgearMpsApproved'), vendorSet, range, extraFilters).statuses.find(
               (s) => s.label === ACK_SUCCESS,
             )?.count ?? 0
             const statuses = tag.statuses
@@ -224,9 +226,9 @@ function Section({
           // Sent + ACK cards share one outbound source so totals cannot drift.
           const isNetgearMpsPair = c.key === 'netgearMpsApproved' || c.key === 'netgearMpsApprovedAck'
           const sourceKey = isNetgearMpsPair ? 'netgearMpsApproved' : c.key
-          const a = aggregate(rowsOf(snap, sourceKey), vendorSet, range)
+          const a = aggregate(rowsOf(snap, sourceKey), vendorSet, range, extraFilters)
           const page1Fa = c.ofFromPage1MpsFullyApproved || isNetgearMpsPair
-            ? (aggregate(snap.modules.mps ?? [], vendorSet, range).statuses.find((s) => s.label === MPS_FA)?.count ?? 0)
+            ? (aggregate(snap.modules.mps ?? [], vendorSet, range, extraFilters).statuses.find((s) => s.label === MPS_FA)?.count ?? 0)
             : null
           let statuses =
             c.ofFromPage1MpsFullyApproved || isNetgearMpsPair
@@ -336,7 +338,7 @@ function Section({
                     ? {
                         'Not Sent': {
                           title: 'GR Service · Not Sent reasons',
-                          statuses: aggregate(snap.modules.fusionGrNotSent ?? [], vendorSet, range).statuses,
+                          statuses: aggregate(snap.modules.fusionGrNotSent ?? [], vendorSet, range, extraFilters).statuses,
                           emptyHint: 'Awaiting snapshot refresh',
                         },
                       }
@@ -377,6 +379,13 @@ function Report() {
     options,
     selected,
     setSelected,
+    selectedYears,
+    yearOptions,
+    setSelectedYears,
+    selectedProjectTypes,
+    projectTypeOptions,
+    setSelectedProjectTypes,
+    extraFilters,
     selection,
     setSelection,
     range,
@@ -398,6 +407,12 @@ function Report() {
       options={options}
       selected={selected}
       onVendorsChange={setSelected}
+      yearOptions={yearOptions}
+      selectedYears={selectedYears}
+      onYearsChange={setSelectedYears}
+      projectTypeOptions={projectTypeOptions}
+      selectedProjectTypes={selectedProjectTypes}
+      onProjectTypesChange={setSelectedProjectTypes}
       selection={selection}
       rangeLabel={rangeLabel}
       minDate={snap?.since ?? ''}
@@ -429,6 +444,7 @@ function Report() {
               snap={snap}
               vendorSet={vendorSet}
               range={range}
+              extraFilters={extraFilters}
             />
             <Section
               title="Fusion"
@@ -438,6 +454,7 @@ function Report() {
               snap={snap}
               vendorSet={vendorSet}
               range={range}
+              extraFilters={extraFilters}
             />
           </div>
 

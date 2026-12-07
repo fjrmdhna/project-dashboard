@@ -4,6 +4,7 @@ import Link from 'next/link'
 import { usePathname, useSearchParams } from 'next/navigation'
 import type { ReactNode } from 'react'
 import { DateFilter, type DateSelection } from '@/components/sanitation/DateFilter'
+import { MultiSelectFilter, type MultiSelectOption } from '@/components/sanitation/MultiSelectFilter'
 import { VendorFilter } from '@/components/sanitation/VendorFilter'
 
 type VendorOpt = { code: string; name: string }
@@ -14,6 +15,12 @@ type Props = {
   options: VendorOpt[]
   selected: string[]
   onVendorsChange: (codes: string[]) => void
+  yearOptions?: MultiSelectOption[]
+  selectedYears?: string[]
+  onYearsChange?: (years: string[]) => void
+  projectTypeOptions?: MultiSelectOption[]
+  selectedProjectTypes?: string[]
+  onProjectTypesChange?: (pts: string[]) => void
   selection: DateSelection
   rangeLabel: string
   minDate: string
@@ -39,6 +46,12 @@ export function SanitationShell({
   options,
   selected,
   onVendorsChange,
+  yearOptions = [],
+  selectedYears = [],
+  onYearsChange,
+  projectTypeOptions = [],
+  selectedProjectTypes = [],
+  onProjectTypesChange,
   selection,
   rangeLabel,
   minDate,
@@ -65,8 +78,32 @@ export function SanitationShell({
             <h1 className="min-w-0 text-sm font-extrabold md:truncate sm:text-base" title={titleTooltip ?? title}>
               {title}
             </h1>
-            <div className="flex shrink-0 flex-wrap items-center gap-2 md:flex-nowrap">
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
               {options.length > 0 && <VendorFilter options={options} selected={selected} onChange={onVendorsChange} />}
+              {yearOptions.length > 0 && onYearsChange && (
+                <MultiSelectFilter
+                  label="Year"
+                  allLabel="All"
+                  pluralNoun="years"
+                  options={yearOptions}
+                  selected={selectedYears}
+                  onChange={onYearsChange}
+                  minWidthClass="min-w-28"
+                />
+              )}
+              {projectTypeOptions.length > 0 && onProjectTypesChange && (
+                <MultiSelectFilter
+                  label="Project Type"
+                  allLabel="All"
+                  pluralNoun="types"
+                  options={projectTypeOptions}
+                  selected={selectedProjectTypes}
+                  onChange={onProjectTypesChange}
+                  searchable
+                  searchPlaceholder="Search project type…"
+                  minWidthClass="min-w-44"
+                />
+              )}
               {minDate && (
                 <DateFilter value={selection} min={minDate} max={maxDate} label={rangeLabel} onChange={onDateChange} />
               )}
