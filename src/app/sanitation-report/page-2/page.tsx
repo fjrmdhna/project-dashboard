@@ -70,7 +70,7 @@ const FUSION_CARDS: CardDef[] = [
     tone: 'violet',
     excludeNotSent: true,
     showAmounts: true,
-    hint: 'Oracle Fusion INTINV-005 material files for Fully Approved MATC/BABT system keys. Rp = material-line MPS PO value only (qty × latest IDR net price). Status: Not Sent / Waiting ACK / ACK Success / ACK Error.',
+    hint: 'Oracle Fusion INTINV-005 material files for Fully Approved MATC/BABT system keys. Status per system key (1.a): ACK Success = all BA lines SUCCESS; Partial ACK = some SUCCESS but still Waiting/Not Sent/Error; ACK Error = ERROR only (no SUCCESS); Waiting ACK = sent with no final ACK; Not Sent = not exported. Rp = MPS material-line PO value (qty × latest IDR net price) for BA lines in that bucket — ACK Success & Partial ACK count SUCCESS lines only. Same PO+line on different BAs are separate; re-exports keep latest ACK per interface row.',
   },
   {
     key: 'siteTransfer',

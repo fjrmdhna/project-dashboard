@@ -909,10 +909,13 @@ const Q = {
       from (${MATC_SK}) m
       left join sitelist_mt sm on sm.system_key = m.sk) x group by 1,2,3,4`,
 
-  // GR Material (INTINV-005): basis = unique SK Fully Approved (prioritas workflow).
-  // Match material files across ALL completed BAs for that SK (bukan BA terbaru saja); ACK digabung per SK.
-  // Line GATE_FILTERED / GR-rejected tidak dihitung.
-  matcGr: `with fa as materialized (select sk, d, a from (${MATC_SK}) m where m.wf = 'completed'),
+  // GR Material (INTINV-005): unique SK Fully Approved MATC.
+  // Status 1.a: ACK Success = semua line SUCCESS; Partial ACK = ada SUCCESS tapi belum semua
+  //   (sisa Waiting/Not Sent/Error); ACK Error = ada ERROR tanpa SUCCESS; Waiting ACK = terkirim tanpa final;
+  //   Not Sent = belum export material.
+  // Rp: MPS material line (qty × latest IDR PO) yang match BA line pada bucket status.
+  // ACK Success & Partial ACK = line SUCCESS saja. BA+line tidak digabung lintas BA; re-export = latest ACK/id.
+  matcGr: `with fa as materialized (select sk, d from (${MATC_SK}) m where m.wf = 'completed'),
     fa_ba as materialized (
       select distinct b.ba, b.sk from (
         select mc.ba_number ba, dd.system_key sk
@@ -923,11 +926,18 @@ const Q = {
         group by mc.ba_number, dd.system_key) b
       where b.sk in (select sk from fa)
         and ${WF_LATEST('material_certificates', 'b.ba')} = 'completed'),
+    ba_lines as materialized (
+      select distinct dd.system_key sk, dd.ba_number ba, dd.po_number po, trim(dd.line_item) li
+      from material_certificate_details dd
+      join fa_ba fb on fb.ba = dd.ba_number and fb.sk = dd.system_key
+      where dd.gr_rejected_at is null
+        and dd.po_number is not null and nullif(trim(dd.line_item), '') is not null),
     lines as materialized (
-      select fb.sk, i.id, i.export_status
+      select fb.sk, i.id, i.ba_number ba, trim(i.line_item::text) li, i.export_status
       from oracle_fusion_intinv_005_interface i
       join fa_ba fb on fb.ba = i.ba_number
       where coalesce(i.file_type,'') not ilike 'service%'
+        and coalesce(i.file_type,'') not ilike '%reversal%'
         and coalesce(i.export_status,'') <> 'GATE_FILTERED'
         and not exists (select 1 from material_certificate_details rej where rej.ba_number = i.ba_number
           and rej.line_item = i.line_item::text and rej.gr_rejected_at is not null)),
@@ -935,18 +945,106 @@ const Q = {
       select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
       from oracle_fusion_intinv_005_ack a where a.interface_id_ref in (select id from lines)
       order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc),
+    line_st as materialized (
+      select l.sk, l.id, l.ba, l.li,
+        case
+          when k.ack_status = 'SUCCESS' then 'ACK Success'
+          when k.ack_status = 'ERROR' then 'ACK Error'
+          when l.export_status = 'EXPORTED' or k.ack_status is not null then 'Waiting ACK'
+          else 'Not Sent'
+        end ls
+      from lines l left join ack k on k.interface_id_ref = l.id),
     g as materialized (
-      select l.sk, count(*) lines,
-        count(*) filter (where l.export_status = 'EXPORTED' or k.ack_status is not null) sent,
-        count(*) filter (where k.ack_status = 'SUCCESS') ok,
-        count(*) filter (where k.ack_status = 'ERROR') err
-      from lines l left join ack k on k.interface_id_ref = l.id
-      group by l.sk)
-    select v, s, d, p, count(*) n, sum(a)::bigint a from (
-      select ${VENDOR_BY_SYSTEM_KEY('f.sk')} v, f.d d, sm.project_type::text p, f.a a,
-        case when g.sk is null then 'Not Sent' when g.err > 0 then 'ACK Error'
-             when g.ok = g.lines then 'ACK Success' when g.sent > 0 then 'Waiting ACK' else 'Not Sent' end s
-      from fa f left join g on g.sk = f.sk left join sitelist_mt sm on sm.system_key = f.sk) x group by 1,2,3,4`,
+      select sk, count(*) as lines,
+        count(*) filter (where ls <> 'Not Sent') sent,
+        count(*) filter (where ls = 'ACK Success') ok,
+        count(*) filter (where ls = 'ACK Error') err
+      from line_st group by sk),
+    sk_st as materialized (
+      select f.sk, f.d,
+        case
+          when g.sk is null then 'Not Sent'
+          when g.ok = g.lines and g.lines > 0 then 'ACK Success'
+          when g.ok > 0 then 'Partial ACK'
+          when g.err > 0 then 'ACK Error'
+          when g.sent > 0 then 'Waiting ACK'
+          else 'Not Sent'
+        end s
+      from fa f left join g on g.sk = f.sk),
+    tp_idr as materialized (
+      select distinct on (t.po_number, t.line_subline)
+        t.po_number po, t.line_subline li, t.net_price::numeric np
+      from transaction_po t
+      where ${IN_PO('t.po_number')}
+        and upper(trim(coalesce(t.currency,''))) = 'IDR' and t.net_price ~ ${NUM_RE}
+      order by t.po_number, t.line_subline, t.created_at desc, t.id desc),
+    mps_tx as materialized (
+      select distinct on (p.system_key) p.system_key sk, p.transaction_id
+      from mapping_systemkey_po p
+      where p.system_key in (select sk from fa)
+        and p.transaction_id is not null and p.transaction_id <> ''
+        and ${IN_PO('p.po')}
+      order by p.system_key, p.update_time desc nulls last, p.transaction_id desc),
+    mps_line_val as materialized (
+      select m.sk, p.po, trim(p.material_line_item) li,
+        sum(case when p.quanty_mapping ~ ${NUM_RE} then p.quanty_mapping::numeric * tp.np end) a
+      from mps_tx m
+      join mapping_systemkey_po p on p.system_key = m.sk and p.transaction_id = m.transaction_id
+      left join tp_idr tp on tp.po = p.po and tp.li = p.material_line_item
+      where not ${IS_SVC('p')}
+        and nullif(trim(p.material_line_item), '') is not null
+      group by 1,2,3),
+    success_keys as materialized (
+      select distinct b.sk, b.po, b.li
+      from ba_lines b join line_st ls on ls.ba = b.ba and ls.sk = b.sk and ls.li = b.li
+      where ls.ls = 'ACK Success'),
+    waiting_keys as materialized (
+      select distinct b.sk, b.po, b.li
+      from ba_lines b join line_st ls on ls.ba = b.ba and ls.sk = b.sk and ls.li = b.li
+      where ls.ls = 'Waiting ACK'),
+    error_keys as materialized (
+      select distinct b.sk, b.po, b.li
+      from ba_lines b join line_st ls on ls.ba = b.ba and ls.sk = b.sk and ls.li = b.li
+      where ls.ls = 'ACK Error'),
+    notsent_keys as materialized (
+      select b.sk, b.po, b.li from ba_lines b
+      left join line_st ls on ls.ba = b.ba and ls.sk = b.sk and ls.li = b.li
+        and ls.ls in ('ACK Success', 'Waiting ACK', 'ACK Error')
+      where ls.id is null),
+    amt_success as materialized (
+      select k.sk, coalesce(sum(v.a), 0) a
+      from success_keys k left join mps_line_val v on v.sk = k.sk and v.po = k.po and v.li = k.li
+      group by k.sk),
+    amt_waiting as materialized (
+      select k.sk, coalesce(sum(v.a), 0) a
+      from waiting_keys k left join mps_line_val v on v.sk = k.sk and v.po = k.po and v.li = k.li
+      group by k.sk),
+    amt_error as materialized (
+      select k.sk, coalesce(sum(v.a), 0) a
+      from error_keys k left join mps_line_val v on v.sk = k.sk and v.po = k.po and v.li = k.li
+      group by k.sk),
+    amt_notsent as materialized (
+      select k.sk, coalesce(sum(v.a), 0) a
+      from notsent_keys k left join mps_line_val v on v.sk = k.sk and v.po = k.po and v.li = k.li
+      group by k.sk),
+    sk_amt as materialized (
+      select s.sk, s.s, s.d,
+        case s.s
+          when 'ACK Success' then coalesce(asu.a, 0)
+          when 'Partial ACK' then coalesce(asu.a, 0)
+          when 'Waiting ACK' then coalesce(aw.a, 0)
+          when 'ACK Error' then coalesce(ae.a, 0)
+          else coalesce(an.a, 0)
+        end a
+      from sk_st s
+      left join amt_success asu on asu.sk = s.sk
+      left join amt_waiting aw on aw.sk = s.sk
+      left join amt_error ae on ae.sk = s.sk
+      left join amt_notsent an on an.sk = s.sk)
+    select ${VENDOR_BY_SYSTEM_KEY('x.sk')} v, x.s, x.d, sm.project_type::text p, count(*) n, sum(x.a)::bigint a
+    from sk_amt x
+    left join sitelist_mt sm on sm.system_key = x.sk
+    group by 1,2,3,4`,
 
   // PATP: di pg = 1 query monolit (need CTE sekali). Di DBX default di-skip (lihat SKIP_PATP_ON_DBX).
   ...PATP_QUERIES,
@@ -1606,10 +1704,11 @@ function toneOf(label) {
   if (/^anomaly:/.test(l) && /ack error|without mps export/.test(l)) return 'bad'
   if (/^anomaly:/.test(l)) return 'wait'
   if (/reject|cancel|dropped|ack error/.test(l)) return 'bad'
+  // Partial ACK before "ack success" so it stays wait (mix SUCCESS + unfinished).
+  if (/partial ack/.test(l)) return 'wait'
   if (/fully approved|fully implemented|^approved|ack success|has bf on master tracker/.test(l)) return 'ok'
   if (/^backfill\b/.test(l)) return 'neutral'
-  // Partial ACK before generic "ack success" ok-match is avoided by checking partial first via "partial|waiting|..."
-  if (/partial ack|waiting|progress|draft|reserved|ready|await|pending|no workflow|not sent|not approved|\bneed\b/.test(l)) return 'wait'
+  if (/waiting|progress|draft|reserved|ready|await|pending|no workflow|not sent|not approved|\bneed\b/.test(l)) return 'wait'
   return 'neutral'
 }
 
