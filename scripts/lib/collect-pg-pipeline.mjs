@@ -311,47 +311,185 @@ export async function collectPgSharedPipeline(client, opts) {
   })
 
   await exec('matcGr', async () => {
+    // Status 1.a + Rp per BA-line bucket. Steps are separate statements so each
+    // gets a fresh statement_timeout budget and emits its own timing.
     const baScopeSql = baScope('material_certificate_details', 'mc.ba_number')
       .replace(/in \(select po from scope_po\)/g, 'in (select po from t_scope_po)')
       .replace(/not in \(select po from scope_po\)/g, 'not in (select po from t_scope_po)')
-    const { rows } = await client.query(`
-      with fa as materialized (select sk, d, a from t_matc_sk where wf = 'completed'),
-      fa_ba as materialized (
-        select distinct b.ba, b.sk from (
-          select mc.ba_number ba, dd.system_key sk
-          from material_certificates mc
-          join material_certificate_details dd on dd.ba_number = mc.ba_number
-          where ${baScopeSql}
-            and dd.system_key is not null and dd.system_key <> ''
-          group by mc.ba_number, dd.system_key) b
-        where b.sk in (select sk from fa)
-          and ${wfLatest('material_certificates', 'b.ba')} = 'completed'),
-      lines as materialized (
-        select fb.sk, i.id, i.export_status
-        from oracle_fusion_intinv_005_interface i
-        join fa_ba fb on fb.ba = i.ba_number
-        where coalesce(i.file_type,'') not ilike 'service%'
-          and coalesce(i.export_status,'') <> 'GATE_FILTERED'
-          and not exists (select 1 from material_certificate_details rej where rej.ba_number = i.ba_number
-            and rej.line_item = i.line_item::text and rej.gr_rejected_at is not null)),
-      ack as materialized (
-        select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
-        from oracle_fusion_intinv_005_ack a where a.interface_id_ref in (select id from lines)
-        order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc),
-      g as materialized (
-        select l.sk, count(*) lines,
-          count(*) filter (where l.export_status = 'EXPORTED' or k.ack_status is not null) sent,
-          count(*) filter (where k.ack_status = 'SUCCESS') ok,
-          count(*) filter (where k.ack_status = 'ERROR') err
-        from lines l left join ack k on k.interface_id_ref = l.id
-        group by l.sk)
-      select v, s, d, p, count(*) n, sum(a)::bigint a from (
-        select ${vendorBySk('f.sk')} v, f.d d, sm.project_type::text p, f.a a,
-          case when g.sk is null then 'Not Sent' when g.err > 0 then 'ACK Error'
-               when g.ok = g.lines then 'ACK Success' when g.sent > 0 then 'Waiting ACK' else 'Not Sent' end s
-        from fa f left join g on g.sk = f.sk left join sitelist_mt sm on sm.system_key = f.sk) x group by 1,2,3,4
-    `)
-    return rows
+    const step = async (label, sql) => {
+      const t0 = Date.now()
+      const res = await client.query(sql)
+      log(`matcGr/${label}: ${Date.now() - t0} ms`)
+      return res
+    }
+
+    // --- status path (shape of the old ~16s query + Partial ACK) ---
+    await step('fa', `
+      create temp table t_mgr_fa as select sk, d from t_matc_sk where wf = 'completed';
+      create index on t_mgr_fa (sk)`)
+
+    await step('fa_ba', `
+      create temp table t_mgr_fa_ba as
+      select distinct b.ba, b.sk from (
+        select mc.ba_number ba, dd.system_key sk
+        from material_certificates mc
+        join material_certificate_details dd on dd.ba_number = mc.ba_number
+        where ${baScopeSql}
+          and dd.system_key is not null and dd.system_key <> ''
+        group by mc.ba_number, dd.system_key) b
+      where b.sk in (select sk from t_mgr_fa)
+        and ${wfLatest('material_certificates', 'b.ba')} = 'completed';
+      create index on t_mgr_fa_ba (ba);
+      create index on t_mgr_fa_ba (sk, ba)`)
+
+    // Keep line grain here (ba+li) so amount step can reuse it; status aggregate
+    // still matches the old SK rollup with Partial ACK (1.a).
+    await step('iface', `
+      create temp table t_mgr_iface as
+      select fb.sk, i.id, i.ba_number ba, btrim(i.line_item::text) li, i.export_status
+      from oracle_fusion_intinv_005_interface i
+      join t_mgr_fa_ba fb on fb.ba = i.ba_number
+      where coalesce(i.file_type,'') not ilike 'service%'
+        and coalesce(i.file_type,'') not ilike '%reversal%'
+        and coalesce(i.export_status,'') <> 'GATE_FILTERED'
+        and not exists (
+          select 1 from material_certificate_details rej
+          where rej.ba_number = i.ba_number
+            and rej.line_item = i.line_item::text
+            and rej.gr_rejected_at is not null);
+      create index on t_mgr_iface (id);
+      create index on t_mgr_iface (ba, sk, li)`)
+
+    await step('ack', `
+      create temp table t_mgr_ack as
+      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
+      from oracle_fusion_intinv_005_ack a
+      where a.interface_id_ref in (select id from t_mgr_iface)
+      order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc;
+      create index on t_mgr_ack (interface_id_ref)`)
+
+    await step('line_st', `
+      create temp table t_mgr_line_st as
+      select l.sk, l.id, l.ba, l.li,
+        case
+          when k.ack_status = 'SUCCESS' then 'ACK Success'
+          when k.ack_status = 'ERROR' then 'ACK Error'
+          when l.export_status = 'EXPORTED' or k.ack_status is not null then 'Waiting ACK'
+          else 'Not Sent'
+        end ls
+      from t_mgr_iface l
+      left join t_mgr_ack k on k.interface_id_ref = l.id;
+      create index on t_mgr_line_st (sk);
+      create index on t_mgr_line_st (ba, sk, li)`)
+
+    await step('sk_st', `
+      create temp table t_mgr_sk_st as
+      select f.sk, f.d,
+        case
+          when g.sk is null then 'Not Sent'
+          when g.ok = g.lines and g.lines > 0 then 'ACK Success'
+          when g.ok > 0 then 'Partial ACK'
+          when g.err > 0 then 'ACK Error'
+          when g.sent > 0 then 'Waiting ACK'
+          else 'Not Sent'
+        end s
+      from t_mgr_fa f
+      left join (
+        select sk, count(*) as lines,
+          count(*) filter (where ls <> 'Not Sent') sent,
+          count(*) filter (where ls = 'ACK Success') ok,
+          count(*) filter (where ls = 'ACK Error') err
+        from t_mgr_line_st group by sk
+      ) g on g.sk = f.sk;
+      create index on t_mgr_sk_st (sk);
+      create index on t_mgr_sk_st (s, sk)`)
+
+    // --- Rp: only (sk,po,li) buckets each SK status actually needs ---
+    await step('need', `
+      create temp table t_mgr_need as
+      select s.sk,
+        case
+          when s.s in ('ACK Success', 'Partial ACK') then 'ACK Success'
+          when s.s = 'Waiting ACK' then 'Waiting ACK'
+          when s.s = 'ACK Error' then 'ACK Error'
+          else 'Not Sent'
+        end need_ls
+      from t_mgr_sk_st s;
+      create index on t_mgr_need (sk, need_ls)`)
+
+    await step('ba_lines', `
+      create temp table t_mgr_ba_lines as
+      select distinct dd.system_key sk, dd.ba_number ba, dd.po_number po, btrim(dd.line_item) li
+      from material_certificate_details dd
+      join t_mgr_fa_ba fb on fb.ba = dd.ba_number and fb.sk = dd.system_key
+      where dd.gr_rejected_at is null
+        and dd.po_number is not null and nullif(btrim(dd.line_item), '') is not null;
+      create index on t_mgr_ba_lines (ba, sk, li);
+      create index on t_mgr_ba_lines (sk, po, li)`)
+
+    await step('ba_line_st', `
+      create temp table t_mgr_ba_line_st as
+      select b.sk, b.po, b.li,
+        case coalesce(min(case ls.ls
+            when 'ACK Error' then 1
+            when 'Waiting ACK' then 2
+            when 'ACK Success' then 3
+            else 4 end), 4)
+          when 1 then 'ACK Error'
+          when 2 then 'Waiting ACK'
+          when 3 then 'ACK Success'
+          else 'Not Sent'
+        end ls
+      from t_mgr_ba_lines b
+      left join t_mgr_line_st ls on ls.ba = b.ba and ls.sk = b.sk and ls.li = b.li
+      group by b.sk, b.po, b.li;
+      create index on t_mgr_ba_line_st (sk, ls);
+      create index on t_mgr_ba_line_st (sk, po, li)`)
+
+    await step('val_lines', `
+      create temp table t_mgr_val_lines as
+      select b.sk, b.po, b.li, b.ls
+      from t_mgr_ba_line_st b
+      join t_mgr_need n on n.sk = b.sk and n.need_ls = b.ls;
+      create index on t_mgr_val_lines (sk, po, li)`)
+
+    // Join MPS qty×IDR only for the trimmed need-set (reuse t_sk + t_tp_idr).
+    await step('mps_li', `
+      create temp table t_mgr_mps_li as
+      select p.system_key sk, p.po, btrim(p.material_line_item) li,
+        sum(case when p.quanty_mapping ~ ${numRe} then p.quanty_mapping::numeric * tp.np end) a
+      from (
+        select distinct sk, po, li from t_mgr_val_lines
+      ) need
+      join t_sk sk on sk.system_key = need.sk
+      join mapping_systemkey_po p
+        on p.system_key = need.sk
+       and p.transaction_id = sk.transaction_id
+       and p.po = need.po
+       and btrim(p.material_line_item) = need.li
+       and not ${isSvc('p')}
+      left join t_tp_idr tp on tp.po = p.po and tp.li = p.material_line_item
+      group by p.system_key, p.po, btrim(p.material_line_item);
+      create index on t_mgr_mps_li (sk, po, li)`)
+
+    await step('amounts', `
+      create temp table t_mgr_amt as
+      select v.sk, v.ls, coalesce(sum(m.a), 0) a
+      from t_mgr_val_lines v
+      left join t_mgr_mps_li m on m.sk = v.sk and m.po = v.po and m.li = v.li
+      group by v.sk, v.ls;
+      create index on t_mgr_amt (sk, ls)`)
+
+    const agg = await step('aggregate', `
+      select ${vendorBySk('x.sk')} v, x.s, x.d, sm.project_type::text p, count(*) n, sum(x.a)::bigint a
+      from (
+        select s.sk, s.s, s.d, coalesce(a.a, 0) a
+        from t_mgr_sk_st s
+        left join t_mgr_amt a on a.sk = s.sk
+      ) x
+      left join sitelist_mt sm on sm.system_key = x.sk
+      group by 1,2,3,4`)
+    return agg.rows
   })
 
   // 5. PATP Base (computed once, shared by patpAll, patpFunnel, fusionAll)

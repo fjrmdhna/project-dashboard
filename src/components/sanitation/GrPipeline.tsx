@@ -5,6 +5,7 @@ import { formatIdr, formatIdrFull, pct, type StatusItem } from '@/lib/sanitation
 /** Label status GR yang dihasilkan collector (`matcGr`). Harus sama dengan scripts/sanitation-snapshot.mjs. */
 const GR = {
   success: 'ACK Success',
+  partial: 'Partial ACK',
   waiting: 'Waiting ACK',
   error: 'ACK Error',
   notSent: 'Not Sent',
@@ -20,6 +21,7 @@ export type FusionLeg = { label: string; interfaceId: string; statuses: StatusIt
 type LegMetrics = {
   leg: FusionLeg
   success: number
+  partial: number
   waiting: number
   error: number
   notSent: number
@@ -30,25 +32,42 @@ type LegMetrics = {
 
 function legMetrics(leg: FusionLeg, total: number, basis: string, hasAmount: boolean): LegMetrics {
   const success = countOf(leg.statuses, GR.success)
+  const partial = countOf(leg.statuses, GR.partial)
   const waiting = countOf(leg.statuses, GR.waiting)
   const error = countOf(leg.statuses, GR.error)
   const notSent = countOf(leg.statuses, GR.notSent)
   const sent = total - notSent
-  const ackAmount = amountOfStatus(leg.statuses, GR.success)
+  // Rp ACK = line SUCCESS only (ACK Success + Partial ACK both store SUCCESS-line value).
+  const ackAmount = amountOfStatus(leg.statuses, GR.success) + amountOfStatus(leg.statuses, GR.partial)
   const detail = [
     `${leg.label} to Oracle Fusion (${leg.interfaceId}), of ${fmt(total)} ${basis}`,
     `Sent: ${fmt(sent)} (${pct(sent, total)} of ${basis})`,
     `ACK rate: ${pct(success, sent)} (ACK Success / Sent)`,
     `ACK Success: ${fmt(success)}`,
+    `Partial ACK: ${fmt(partial)}`,
     `Waiting ACK: ${fmt(waiting)}`,
     `ACK Error: ${fmt(error)}`,
     `Not sent: ${fmt(notSent)}`,
-    ...(hasAmount ? [`Value of ACK Success: ${formatIdrFull(ackAmount)}`] : []),
+    ...(hasAmount ? [`Value of ACK Success lines: ${formatIdrFull(ackAmount)}`] : []),
   ].join('\n')
-  return { leg, success, waiting, error, notSent, sent, ackAmount, detail }
+  return { leg, success, partial, waiting, error, notSent, sent, ackAmount, detail }
 }
 
-function FusionBar({ sent, success, waiting, error, label }: { sent: number; success: number; waiting: number; error: number; label: string }) {
+function FusionBar({
+  sent,
+  success,
+  partial,
+  waiting,
+  error,
+  label,
+}: {
+  sent: number
+  success: number
+  partial: number
+  waiting: number
+  error: number
+  label: string
+}) {
   const seg = (n: number) => (sent ? `${(n / sent) * 100}%` : '0%')
   return (
     <div
@@ -60,7 +79,7 @@ function FusionBar({ sent, success, waiting, error, label }: { sent: number; suc
       aria-valuenow={success}
     >
       <div className={`h-full ${COLOR.green}`} style={{ width: seg(success) }} />
-      <div className={`h-full ${COLOR.yellow}`} style={{ width: seg(waiting) }} />
+      <div className={`h-full ${COLOR.yellow}`} style={{ width: seg(partial + waiting) }} />
       <div className={`h-full ${COLOR.red}`} style={{ width: seg(error) }} />
     </div>
   )
@@ -88,7 +107,14 @@ export function PatpFusionMini({ legs, total, basis = 'Fully Approved PATP' }: {
           {m.leg.label}
           {m.error > 0 && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-600" aria-hidden />}
         </span>
-        <FusionBar sent={m.sent} success={m.success} waiting={m.waiting} error={m.error} label={m.leg.label} />
+        <FusionBar
+          sent={m.sent}
+          success={m.success}
+          partial={m.partial}
+          waiting={m.waiting}
+          error={m.error}
+          label={m.leg.label}
+        />
         <span className="shrink-0 font-bold tabular-nums text-slate-900">{fmt(m.sent)}</span>
         <span className={`shrink-0 tabular-nums ${m.success > 0 ? 'font-semibold text-emerald-700' : 'text-slate-400'}`}>
           {fmt(m.success)} ACK
@@ -119,7 +145,14 @@ export function PatpFusionMini({ legs, total, basis = 'Fully Approved PATP' }: {
             <span className="truncate">{m.leg.label}</span>
             {m.error > 0 && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-rose-600" aria-hidden />}
           </span>
-          <FusionBar sent={m.sent} success={m.success} waiting={m.waiting} error={m.error} label={m.leg.label} />
+          <FusionBar
+            sent={m.sent}
+            success={m.success}
+            partial={m.partial}
+            waiting={m.waiting}
+            error={m.error}
+            label={m.leg.label}
+          />
           <span className="shrink-0 text-right font-bold tabular-nums text-slate-900">{fmt(m.sent)}</span>
           <span className={`shrink-0 whitespace-nowrap text-right tabular-nums ${m.success > 0 ? 'font-semibold text-emerald-700' : 'text-slate-400'}`}>
             {fmt(m.success)} ACK
