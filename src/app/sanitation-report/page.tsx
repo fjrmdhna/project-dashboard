@@ -27,22 +27,24 @@ type CardDef = {
 /** Urutan tampilan = alur bisnis. Grid lg 12 kolom: baris 1 = 4 card, baris 2–3 = 3 card. */
 const CARDS: CardDef[] = [
   { key: 'mps', title: 'MPS', tone: 'cyan', hint: MPS_CARD_HINT },
-  { key: 'baseline', title: 'Baseline', tone: 'navy', hint: 'Counted per unique system key that already has an MPS transaction. A key counts if it appears on a Baseline module record or has any Master Tracker header containing "_bf" with a value. When both exist, status comes from the latest Baseline module record; Master Tracker-only keys use status "Has BF on Master tracker". The "of" number is the total MPS system keys including Reserved/Ready.' },
+  { key: 'baseline', title: 'Baseline', tone: 'navy', hint: 'Counted per unique system key that already has an MPS transaction. A key counts if it appears on a Baseline module record or has any Master Tracker header containing "_bf" with a value. The owning Baseline is the newest non-rejected record; a rejected resubmit does not replace an earlier approved Baseline. Master Tracker-only keys use status "Has BF on Master tracker", which is a Master Tracker flag, not a Baseline module status. The "of" number is the total MPS system keys including Reserved/Ready.' },
   { key: 'caf', title: 'CAF', tone: 'orange', hint: 'Counted per caf_no, current CAF status.' },
-  { key: 'crRelocation', title: 'Change Request', tone: 'red', hint: 'Counted per CR number (type Relocation), latest status; vendor via system key.' },
-  { key: 'matc', title: 'MATC / BABT', tone: 'violet', hint: '1) Fusion / sap-fusion POs only (BAs with any out-of-scope PO are excluded). 2) System key must already have an MPS transaction. 3) At least one material line is required (service-only excluded). 4) One system key = one status across all MATC/BABT BAs, priority Fully Approved > In Progress > Rejected. 5) The "of" number is all material-line MPS system keys including Reserved/Ready. 6) Rp beside the count = material-line PO value of those MATC keys; Rp beside "of" = that full material MPS universe. 7) Fusion GR Material matches material INTINV-005 files across all Fully Approved MATC BAs for each system key.' },
-  { key: 'siteTransfer', title: 'Site Transfer', tone: 'orange', hint: 'Site-to-site transfer to Oracle Fusion (INTINV-007). Universe = done exports ∪ PMIS scheduler queue (Filter A: MOS AF, Current≠Destination, Fusion PO, excluding PO-AUC migration). Big number = keys not in incomplete statuses. Not Sent = not yet sent to Fusion but pass Filter A+B (ready). Waiting Site Transfer Eligibility = Filter A but blocked by Filter B. Partial ACK = at least one export line ACK SUCCESS, but not fully done (still queued needy lines, or some lines still waiting/ERROR). Waiting ACK = sent to Fusion, no ACK yet. ACK Success = all export lines SUCCESS and not queued. ACK Error = ERROR only (no SUCCESS). ACK from latest ACK per export line. Rp = transfer qty × PO net (IDR) for sent; needy-line PO value for queue/partial.' },
-  { key: 'patp', title: 'Acceptance - PATP', tone: 'violet', hint: 'Counted per unique system key that Master Scope Acceptance requires for PATP. If any PATP for the key was Fully Approved, status stays Fully Approved; otherwise the latest acceptance status is used. The "of" number is MPS system keys (including Reserved/Ready) that require PATP per Master Scope Acceptance. Rp beside the count = Current Realisation on the preferred PATP (Fully Approved when present, else latest; mapped quantity x latest PO net price, IDR, PO-based lines only; WO-only has no value). Rp beside "of" = MPS/PO mapped value (all IDR lines) for every system key in that PATP-required universe when the snapshot includes that amount. Fusion funnel (Fully Approved keys): GI Material Rp = material MPS PO only; GR Service Rp = service MPS PO only; Fixed Asset Rp = full MPS transaction (material + service).' },
-  { key: 'fatp', title: 'Acceptance - FATP', tone: 'cyan', hint: 'Counted per unique system key that Master Scope Acceptance requires for FATP, using its latest FATP acceptance (status of that acceptance). The "of" number is MPS system keys (including Reserved/Ready) that require FATP per Master Scope Acceptance (project type + scope category).' },
-  { key: 'endorsement', title: 'Endorsement', tone: 'teal', hint: 'Counted per unique system key, using its latest endorsement (approval status of that system key).' },
-  { key: 'cac', title: 'CAC Acceptance / BAUT', tone: 'teal', hint: 'Counted per unique system key. Status uses workflow priority across all CAC/BAUT BAs for that key (Fully Approved > In Progress > Rejected > No Workflow). The "of" number is the total MPS system keys including Reserved/Ready. Rp beside the count = Realisation of ATP Appendix 2 service lines only on the preferred BA for those CAC system keys; Rp beside "of" = service-line PO value for the full MPS universe (including Reserved/Ready). Fusion funnel matches all Fully Approved BAs for each system key.' },
+  { key: 'crRelocation', title: 'Change Request', tone: 'red', hint: 'Counted per CR number (type Relocation), using the live CR status. Vendor via system key.' },
+  { key: 'matc', title: 'MATC / BABT', tone: 'violet', hint: '1) Fusion / sap-fusion POs only (BAs with any out-of-scope PO are excluded). 2) System key must already have an MPS transaction. 3) At least one material line is required (service-only excluded). A service line is material number starting with 4, or material type starting with Y. 4) One system key = one status across all MATC/BABT BAs, priority Fully Approved > In Progress > Rejected. 5) The "of" number is all material-line MPS system keys including Reserved/Ready. 6) Rp beside the count = material lines on the BA Material Certificate that belong to the system key, on BAs with the status shown (purpose GR quantity x latest PO net price, IDR; the same PO line on several of those BAs counts once); Rp beside "of" = that full material MPS universe. 7) The small GR Material row uses the Page 2 send rules: Blocked keys stay out of of, and Partial ACK stays out of the sent number.' },
+  { key: 'siteTransfer', title: 'Site Transfer', tone: 'orange', hint: 'Oracle Fusion INTINV-007. Dropped and Cancelled keys are excluded. MOS AF is required only for Bulk-to-site. "of" = keys ready to send or already sent. Waiting Site Transfer Eligibility is Blocked and stays out of of. Big number and Rp use ACK Success + Waiting ACK + ACK Error only. Partial ACK stays out of the big number and its Rp.' },
+  { key: 'patp', title: 'Acceptance - PATP', tone: 'violet', hint: 'Counted per unique system key that Master Scope Acceptance requires for PATP. Scope comes from Master Tracker, the same source PMIS uses when creating acceptance. If any PATP for the key was Fully Approved, status stays Fully Approved; otherwise the latest acceptance status is used. Approved with Punchlist is not Fully Approved. The "of" number is MPS system keys (including Reserved/Ready) that require PATP per Master Scope Acceptance. Rp beside the count = Current Realisation on the preferred PATP (Fully Approved when present, else latest; mapped quantity x latest PO net price, IDR, Fusion PO lines mapped to the system key only; WO-only has no value). Rp beside "of" = MPS/PO mapped value (all IDR lines) for every system key in that PATP-required universe. The small Fusion rows use the Page 2 send rules.' },
+  { key: 'fatp', title: 'Acceptance - FATP', tone: 'cyan', hint: 'Counted per unique system key that Master Scope Acceptance requires for FATP, using its latest FATP acceptance (status of that acceptance). Scope comes from Master Tracker. The "of" number is MPS system keys (including Reserved/Ready) that require FATP per Master Scope Acceptance (project type + scope category).' },
+  { key: 'endorsement', title: 'Endorsement', tone: 'teal', hint: 'Counted per unique system key, using the latest endorsement approval row. A pending revoke stays Fully Approved until IOH decides. Revoked is shown separately.' },
+  { key: 'cac', title: 'CAC Acceptance / BAUT', tone: 'teal', hint: 'Counted per unique system key. Status uses workflow priority across all CAC/BAUT BAs for that key (Fully Approved > In Progress > Rejected > No Workflow). The "of" number is the total MPS system keys including Reserved/Ready. Rp beside the count = Realisation of ATP Appendix 2 service lines only on the preferred BA; a service line is material number starting with 4, or material type starting with Y. Rp beside "of" = service-line PO value for the full MPS universe (including Reserved/Ready). The small Fusion rows use the Page 2 send rules.' },
 ]
 
 const NOT_SENT = 'Not Sent'
 const ST_WAITING_ELIGIBILITY = 'Waiting Site Transfer Eligibility'
+const ST_BLOCKED = 'Blocked: Waiting Site Transfer Eligibility'
 const PARTIAL_ACK = 'Partial ACK'
 /** Incomplete = still open work; excluded from Site Transfer big number X. */
-const ST_INCOMPLETE = new Set([NOT_SENT, ST_WAITING_ELIGIBILITY, PARTIAL_ACK])
+const ST_INCOMPLETE = new Set([NOT_SENT, ST_WAITING_ELIGIBILITY, ST_BLOCKED, PARTIAL_ACK])
+const isBlockedStatus = (label: string) => label.startsWith('Blocked') || label === ST_WAITING_ELIGIBILITY
 const GRID = 'grid min-h-0 flex-1 grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-12 lg:grid-rows-3'
 /** Baris 1 (index 0–3): span 3 → 4 card. Baris 2–3: span 4 → 3 card. String utuh untuk Tailwind JIT. */
 const cardSpan = (index: number) => (index < 4 ? 'lg:col-span-3' : 'lg:col-span-4')
@@ -144,26 +146,39 @@ function Report() {
                 c.key === 'mps'
                   ? aggregateCombined([snap.modules.mps, snap.modules.mpsReserved], vendorSet, range, extraFilters)
                   : aggregate(snap.modules[c.key] ?? [], vendorSet, range, extraFilters)
-              // Site Transfer: X = universe − incomplete (Not Sent / Waiting Eligibility / Partial ACK).
+              const cardStatuses = c.key === 'siteTransfer'
+                ? a.statuses.map((s) => (s.label === ST_WAITING_ELIGIBILITY ? { ...s, label: ST_BLOCKED } : s))
+                : a.statuses
+              const stEligible = c.key === 'siteTransfer'
+                ? cardStatuses.filter((s) => !isBlockedStatus(s.label))
+                : cardStatuses
+              const stOfCount = stEligible.reduce((sum, s) => sum + s.count, 0)
+              const stOfAmount = stEligible.reduce((sum, s) => sum + (s.amount ?? 0), 0)
+              // Site Transfer: X = ACK Success + Waiting ACK + ACK Error. Partial ACK and Blocked stay out.
               const stIncomplete = c.key === 'siteTransfer'
-                ? a.statuses.filter((s) => ST_INCOMPLETE.has(s.label))
+                ? cardStatuses.filter((s) => ST_INCOMPLETE.has(s.label))
                 : []
               const stIncompleteCount = stIncomplete.reduce((sum, s) => sum + s.count, 0)
               const stIncompleteAmount = stIncomplete.reduce((sum, s) => sum + (s.amount ?? 0), 0)
-              const xCount = a.created - stIncompleteCount
-              const xAmount = a.amount !== undefined ? a.amount - stIncompleteAmount : undefined
+              const xCount = c.key === 'siteTransfer' ? a.created - stIncompleteCount : a.created
+              const xAmount = c.key === 'siteTransfer' && a.amount !== undefined
+                ? a.amount - stIncompleteAmount
+                : a.amount
               let note: ReactNode
-              if (c.key === 'matc' && snap.modules.matcGr) {
-                const gr = aggregate(snap.modules.matcGr, vendorSet, range, extraFilters)
-                note = <PatpFusionMini total={gr.created} basis="Fully Approved system key" legs={[{ label: 'GR Material', interfaceId: 'INTINV-005', statuses: gr.statuses }]} />
+              const grRows = snap.modules.page2MatcGr?.length ? snap.modules.page2MatcGr : snap.modules.matcGr
+              if (c.key === 'matc' && grRows) {
+                const gr = aggregate(grRows, vendorSet, range, extraFilters)
+                note = <PatpFusionMini total={gr.created} basis="keys ready to send or already sent" legs={[{ label: 'GR Material', interfaceId: 'INTINV-005', statuses: gr.statuses }]} />
               }
-              if (c.key === 'cac' && snap.modules.cacGr && snap.modules.cacFa) {
-                const grs = aggregate(snap.modules.cacGr, vendorSet, range, extraFilters)
-                const fa = aggregate(snap.modules.cacFa, vendorSet, range, extraFilters)
+              const fusionGrRows = snap.modules.fusionGr?.length ? snap.modules.fusionGr : snap.modules.cacGr
+              const fusionFaRows = snap.modules.fusionFa?.length ? snap.modules.fusionFa : snap.modules.cacFa
+              if (c.key === 'cac' && fusionGrRows && fusionFaRows) {
+                const grs = aggregate(fusionGrRows, vendorSet, range, extraFilters)
+                const fa = aggregate(fusionFaRows, vendorSet, range, extraFilters)
                 note = (
                   <PatpFusionMini
                     total={grs.created}
-                    basis="Fully Approved system key"
+                    basis="keys ready to send or already sent"
                     legs={[
                       { label: 'GR Service', interfaceId: 'INTINV-005', statuses: grs.statuses },
                       { label: 'Fixed Asset', interfaceId: 'INTPPM-002', statuses: fa.statuses },
@@ -171,14 +186,17 @@ function Report() {
                   />
                 )
               }
-              if (c.key === 'patp' && snap.modules.patpGi && snap.modules.patpGr && snap.modules.patpFa) {
-                const gi = aggregate(snap.modules.patpGi, vendorSet, range, extraFilters)
-                const grs = aggregate(snap.modules.patpGr, vendorSet, range, extraFilters)
-                const fa = aggregate(snap.modules.patpFa, vendorSet, range, extraFilters)
+              const giRows = snap.modules.page2Gi?.length ? snap.modules.page2Gi : snap.modules.patpGi
+              const patpGrRows = snap.modules.fusionGr?.length ? snap.modules.fusionGr : snap.modules.patpGr
+              const patpFaRows = snap.modules.fusionFa?.length ? snap.modules.fusionFa : snap.modules.patpFa
+              if (c.key === 'patp' && giRows && patpGrRows && patpFaRows) {
+                const gi = aggregate(giRows, vendorSet, range, extraFilters)
+                const grs = aggregate(patpGrRows, vendorSet, range, extraFilters)
+                const fa = aggregate(patpFaRows, vendorSet, range, extraFilters)
                 note = (
                   <PatpFusionMini
                     total={gi.created}
-                    basis="Fully Approved system key"
+                    basis="keys ready to send or already sent"
                     legs={[
                       { label: 'GI Material', interfaceId: 'INTINV-006', statuses: gi.statuses },
                       { label: 'GR Service', interfaceId: 'INTINV-005', statuses: grs.statuses },
@@ -208,7 +226,7 @@ function Report() {
                       : c.key === 'matc' && snap.modules.mpsMaterial
                         ? ofLabel(aggregate(snap.modules.mpsMaterial, vendorSet, range, extraFilters))
                         : c.key === 'siteTransfer'
-                          ? ofLabel(a)
+                          ? ofLabel({ created: stOfCount, amount: a.amount !== undefined ? stOfAmount : undefined })
                         : c.key === 'fatp' && snap.modules.fatpScope
                           ? `of ${fmt(aggregate(snap.modules.fatpScope, vendorSet, range, extraFilters).created)} system key`
                           : c.key === 'patp' && snap.modules.patpScope
@@ -227,7 +245,13 @@ function Report() {
                   stackSub={c.key === 'cac' || c.key === 'patp' || c.key === 'matc' || c.key === 'fatp' || c.key === 'siteTransfer'}
                   dimmed={a.created === 0}
                 >
-                  <StatusBreakdown statuses={a.statuses} total={a.created} title={c.title} tall={c.key === 'patp' || c.key === 'cac' ? 'compact' : false} />
+                  <StatusBreakdown
+                    statuses={cardStatuses}
+                    total={c.key === 'siteTransfer' ? stOfCount : a.created}
+                    title={c.title}
+                    tall={c.key === 'patp' || c.key === 'cac' ? 'compact' : false}
+                    anomalyPrefix={c.key === 'siteTransfer' ? 'Blocked' : undefined}
+                  />
                 </ModuleCard>
               )
             })}

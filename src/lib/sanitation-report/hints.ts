@@ -1,3 +1,3 @@
 /** Shared card copy so Page 1 and Page 2 always describe the same metric the same way. */
 export const MPS_CARD_HINT =
-  'Counted per unique system key. Keys with an MPS transaction use the approval status of the latest transaction; keys without a transaction yet appear as Reserved/Ready. Rp = sum of mapped quantity x latest PO net price (IDR) over all lines of the system key (including Reserved/Ready).'
+  'Counted per unique system key. Keys with an MPS transaction use the PMIS mapping status of their lines. Dropped and Cancelled lines are ignored. If lines on the same key differ, the card shows the earliest unfinished status. Keys without a transaction yet appear as Reserved/Ready. Rp = sum of mapped quantity x latest PO net price (IDR) over all lines of the system key (including Reserved/Ready). A line recorded more than once for the same system key, PO, and line item counts once.'

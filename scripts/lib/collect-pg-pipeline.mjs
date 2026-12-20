@@ -28,11 +28,18 @@
  *   log?: (msg: string) => void,
  * }} opts
  */
+import { createScopedOkx } from './collect-okx.mjs'
+import { prepareFusionLineValues } from './fusion-line-values.mjs'
+import { prepareMasterTrackerJson } from './mt-json-cache.mjs'
+import { collectCacAll } from './collect-cac-all.mjs'
+import { importCacTables, runCacInParallel } from './cac-parallel.mjs'
+
 export async function collectPgSharedPipeline(client, opts) {
   const {
     dt,
     numRe,
     isSvc,
+    page1Svc = isSvc,
     wfLabel,
     wfLatest,
     vendorBySk,
@@ -56,42 +63,43 @@ export async function collectPgSharedPipeline(client, opts) {
     }
   }
 
+  // CAC does not depend on PATP, so it runs on its own connection at the same time.
+  const cacParallel = process.env.PMIS_DATABASE_URL && process.env.SANITATION_CAC_PARALLEL !== '0'
+    ? runCacInParallel({
+        connectionString: process.env.PMIS_DATABASE_URL,
+        timeoutMs: 600000,
+        numRe,
+        opts: { dt, numRe, page1Svc, wfLabel, funnelStatus },
+      }).then(
+        (result) => ({ ok: true, ...result }),
+        (error) => ({ ok: false, error }),
+      )
+    : null
+
   // 1. Foundation tables (shared across almost every module)
   await exec('pg_base', async () => {
     await client.query(`
       create temp table t_scope_po as
-      select distinct po_number po from transaction_po
-      where sync_source in ('sap-fusion','fusion') and po_number is not null;
+      select po_number po from transaction_po
+      where sync_source = 'fusion' and po_number is not null
+      union
+      select po_number from transaction_po
+      where sync_source = 'sap-fusion' and po_number is not null;
       create index on t_scope_po (po);
+      analyze t_scope_po;
 
       create temp table t_tp_idr as
       select distinct on (t.po_number, t.line_subline)
         t.po_number po, t.line_subline li, t.net_price::numeric np
       from transaction_po t
-      where t.po_number in (select po from t_scope_po)
-        and upper(trim(coalesce(t.currency,''))) = 'IDR'
+      join t_scope_po sp on sp.po = t.po_number
+      where upper(trim(coalesce(t.currency,''))) = 'IDR'
         and t.net_price ~ ${numRe}
       order by t.po_number, t.line_subline, t.created_at desc, t.id desc;
       create index on t_tp_idr (po, li);
-
-      create temp table t_tx as
-      select p.transaction_id, max(p.update_time) ut
-      from mapping_systemkey_po p
-      where p.po in (select po from t_scope_po) and p.transaction_id is not null
-      group by 1;
-      create index on t_tx (transaction_id);
-
-      create temp table t_okx as
-      select tx.transaction_id, tx.ut
-      from t_tx tx
-      where not exists (
-        select 1 from mapping_systemkey_po q
-        where q.transaction_id = tx.transaction_id
-          and q.po is not null
-          and q.po not in (select po from t_scope_po)
-      );
-      create index on t_okx (transaction_id);
-
+    `)
+    await createScopedOkx(client, { scopeTable: 't_scope_po', prefix: 't' })
+    await client.query(`
       create temp table t_sk as
       select distinct on (p.system_key) p.system_key, p.transaction_id
       from mapping_systemkey_po p
@@ -120,54 +128,95 @@ export async function collectPgSharedPipeline(client, opts) {
       join t_mps_m m using (mps_transaction_id)
       order by t.mps_transaction_id, t.id desc;
       create index on t_mps_b (mps_transaction_id);
+
+      -- Status kartu MPS mengikuti status baris PMIS. Kalau baris satu site beda,
+      -- pakai status yang paling awal belum selesai. Dropped/Cancelled tidak ikut.
+      create temp table t_mps_st as
+      select p.system_key,
+        (array_agg(p.status_id order by
+          case
+            when p.status_id in (12, 13, 14, 15, 31) then 0
+            when p.status_id between 3 and 6 then 1
+            when p.status_id = 7 then 2
+            when p.status_id = 8 then 3
+            when p.status_id = 9 then 4
+            when p.status_id = 10 then 5
+            when p.status_id = 11 then 6
+            else 7
+          end,
+          p.status_id
+        ))[1]::int as status_id
+      from t_sk sk
+      join mapping_systemkey_po p
+        on p.system_key = sk.system_key and p.transaction_id = sk.transaction_id
+      where coalesce(p.status_id, 0) not in (16, 17)
+      group by p.system_key;
+      create index on t_mps_st (system_key);
     `)
   })
 
   // 2. MPS + MPS Reserved + MPS Material (single pass)
   await exec('mps_prep', async () => {
     await client.query(`
+      -- Rp counts one mapping row per system key, PO, and line. Repeated rows use the newest id.
       create temp table t_mps_val as
-      select sk.system_key, sk.transaction_id,
-        count(*) filter (where p.quanty_mapping ~ ${numRe}) n_num,
-        count(*) filter (where not ${isSvc('p')}) nm,
-        sum(case when p.quanty_mapping ~ ${numRe} then p.quanty_mapping::numeric * tp.np end) a,
-        sum(case when ${isSvc('p')} and p.quanty_mapping ~ ${numRe} then p.quanty_mapping::numeric * tp.np end) a_svc,
-        sum(case when not ${isSvc('p')} and p.quanty_mapping ~ ${numRe} then p.quanty_mapping::numeric * tp.np end) a_mat
-      from t_sk sk
-      join mapping_systemkey_po p on p.system_key = sk.system_key and p.transaction_id = sk.transaction_id
-      left join t_tp_idr tp on tp.po = p.po and tp.li = p.material_line_item
+      with src as (
+        select sk.system_key, sk.transaction_id, p.quanty_mapping, ${page1Svc('p')} svc, tp.np,
+          row_number() over (
+            partition by sk.system_key, sk.transaction_id, p.po, p.material_line_item
+            order by p.id desc) rn
+        from t_sk sk
+        join mapping_systemkey_po p on p.system_key = sk.system_key and p.transaction_id = sk.transaction_id
+        left join t_tp_idr tp on tp.po = p.po and tp.li = p.material_line_item
+      )
+      select system_key, transaction_id,
+        count(*) filter (where quanty_mapping ~ ${numRe}) n_num,
+        count(*) filter (where not svc) nm,
+        sum(case when rn = 1 and quanty_mapping ~ ${numRe} then quanty_mapping::numeric * np end) a,
+        sum(case when rn = 1 and svc and quanty_mapping ~ ${numRe} then quanty_mapping::numeric * np end) a_svc,
+        sum(case when rn = 1 and not svc and quanty_mapping ~ ${numRe} then quanty_mapping::numeric * np end) a_mat
+      from src
       group by 1,2;
       create index on t_mps_val (system_key);
       create index on t_mps_val (transaction_id);
 
       create temp table t_mps_res as
-      select p.system_key sk,
-        max(nullif(p.vendor_code,'')) v,
-        ${dt('max(coalesce(p.update_time, p.create_time))')} d,
-        count(*) filter (where not ${isSvc('p')}) nm,
-        sum(case when p.quanty_mapping ~ ${numRe} then p.quanty_mapping::numeric * tp.np end) a,
-        sum(case when ${isSvc('p')} and p.quanty_mapping ~ ${numRe} then p.quanty_mapping::numeric * tp.np end) a_svc,
-        sum(case when not ${isSvc('p')} and p.quanty_mapping ~ ${numRe} then p.quanty_mapping::numeric * tp.np end) a_mat
-      from mapping_systemkey_po p
-      left join t_tp_idr tp on tp.po = p.po and tp.li = p.material_line_item
-      where p.status_id in (1,2)
-        and p.po in (select po from t_scope_po)
-        and p.system_key is not null and p.system_key <> ''
-        and not exists (select 1 from t_txsk where t_txsk.system_key = p.system_key)
-      group by p.system_key;
+      with src as (
+        select p.system_key sk, p.vendor_code, p.update_time, p.create_time, p.quanty_mapping,
+          ${page1Svc('p')} svc, tp.np,
+          row_number() over (
+            partition by p.system_key, p.po, p.material_line_item
+            order by p.id desc) rn
+        from mapping_systemkey_po p
+        left join t_tp_idr tp on tp.po = p.po and tp.li = p.material_line_item
+        where p.status_id in (1,2)
+          and p.po in (select po from t_scope_po)
+          and p.system_key is not null and p.system_key <> ''
+          and not exists (select 1 from t_txsk where t_txsk.system_key = p.system_key)
+      )
+      select sk,
+        max(nullif(vendor_code,'')) v,
+        ${dt('max(coalesce(update_time, create_time))')} d,
+        count(*) filter (where not svc) nm,
+        sum(case when rn = 1 and quanty_mapping ~ ${numRe} then quanty_mapping::numeric * np end) a,
+        sum(case when rn = 1 and svc and quanty_mapping ~ ${numRe} then quanty_mapping::numeric * np end) a_svc,
+        sum(case when rn = 1 and not svc and quanty_mapping ~ ${numRe} then quanty_mapping::numeric * np end) a_mat
+      from src
+      group by sk;
       create index on t_mps_res (sk);
     `)
   })
 
   await exec('mps', async () => {
     const { rows } = await client.query(`
-      select m.vc v, coalesce(ms.name, 'Status ' || b.status_approval) s, m.d d,
+      select m.vc v, coalesce(ms.name, 'Status ' || coalesce(st.status_id, b.status_approval)) s, m.d d,
         sm.project_type::text p, count(*) n,
         coalesce(sum(v.a), 0)::bigint a, coalesce(sum(v.a_svc), 0)::bigint a_svc
       from t_mps_val v
       join t_mps_b b on b.mps_transaction_id = v.transaction_id
       join t_mps_m m on m.mps_transaction_id = v.transaction_id
-      left join mps_status ms on ms.id = b.status_approval
+      left join t_mps_st st on st.system_key = v.system_key
+      left join mps_status ms on ms.id = coalesce(st.status_id, b.status_approval)
       left join sitelist_mt sm on sm.system_key = v.system_key
       where v.n_num > 0
       group by 1,2,3,4
@@ -188,12 +237,13 @@ export async function collectPgSharedPipeline(client, opts) {
 
   await exec('mpsMaterial', async () => {
     const { rows } = await client.query(`
-      select m.vc v, coalesce(ms.name, 'Status ' || b.status_approval) s, m.d d,
+      select m.vc v, coalesce(ms.name, 'Status ' || coalesce(st.status_id, b.status_approval)) s, m.d d,
         sm.project_type::text p, count(*) n, coalesce(sum(v.a_mat), 0)::bigint a
       from t_mps_val v
       join t_mps_b b on b.mps_transaction_id = v.transaction_id
       join t_mps_m m on m.mps_transaction_id = v.transaction_id
-      left join mps_status ms on ms.id = b.status_approval
+      left join t_mps_st st on st.system_key = v.system_key
+      left join mps_status ms on ms.id = coalesce(st.status_id, b.status_approval)
       left join sitelist_mt sm on sm.system_key = v.system_key
       where v.nm > 0
       group by 1,2,3,4
@@ -219,7 +269,14 @@ export async function collectPgSharedPipeline(client, opts) {
           select k.v as sk, b.baseline_id::text as baseline_id, nullif(b.vendor_code,'')::text v,
             regexp_replace(b.baseline_status, '\\s*:.*$', '')::text s,
             ${dt('coalesce(b.update_time, b.create_time)')} d,
-            row_number() over (partition by k.v order by coalesce(b.update_time, b.create_time) desc nulls last, b.baseline_id desc) rn
+            row_number() over (
+              partition by k.v
+              order by
+                case when b.baseline_status ~ '^Rejected' then 1 else 0 end,
+                b.create_time desc nulls last,
+                b.baseline_id_time desc nulls last,
+                b.baseline_id desc
+            ) rn
           from baseline b cross join lateral json_array_elements_text(b.system_key) k(v)
           where json_typeof(b.system_key) = 'array' and k.v <> ''
             and k.v in (select system_key from mpssk)
@@ -289,10 +346,76 @@ export async function collectPgSharedPipeline(client, opts) {
           group by mc.ba_number, dd.system_key) b
         left join lateral (select ${wfLatest('material_certificates', 'b.ba_number')} wf) w on true
         group by b.sk)
-      select z.sk, z.d, coalesce(v.a_mat, 0) a, z.wf
-      from z
-      join t_mps_val v on v.system_key = z.sk
-      where v.nm > 0;
+      , keys as materialized (
+        select z.sk, z.d, z.wf, coalesce(v.a_mat, 0) a_map
+        from z
+        join t_mps_val v on v.system_key = z.sk
+        where v.nm > 0
+      ),
+      -- BA whose workflow matches the status shown for the system key.
+      status_ba as materialized (
+        select distinct b.ba_number ba, b.sk
+        from (
+          select mc.ba_number, dd.system_key sk
+          from material_certificates mc
+          join material_certificate_details dd on dd.ba_number = mc.ba_number
+          where ${baScopeSql}
+            and dd.system_key is not null and dd.system_key <> ''
+          group by mc.ba_number, dd.system_key) b
+        join keys k on k.sk = b.sk
+        where coalesce(${wfLatest('material_certificates', 'b.ba_number')}, '') = coalesce(k.wf, '')
+      ),
+      map_qty as materialized (
+        select p.system_key sk, p.po, ltrim(p.material_line_item::text, '0') li,
+          max(case when p.quanty_mapping ~ ${numRe} then p.quanty_mapping::numeric end) qty
+        from mapping_systemkey_po p
+        join t_sk sk on sk.system_key = p.system_key and sk.transaction_id = p.transaction_id
+        where p.system_key in (select sk from keys)
+        group by 1, 2, 3
+      ),
+      ba_line as materialized (
+        select distinct on (d.system_key, d.ba_number, d.po_number, ltrim(d.line_item::text, '0'))
+          d.system_key sk, d.ba_number ba, d.po_number po, ltrim(d.line_item::text, '0') li,
+          case
+            when d.purpose_gr_qty::text !~ ${numRe} then m.qty
+            when m.qty is not null and d.purpose_gr_qty::numeric > m.qty then m.qty
+            else d.purpose_gr_qty::numeric
+          end qty,
+          b.ts
+        from material_certificate_details d
+        join status_ba sb on sb.ba = d.ba_number and sb.sk = d.system_key
+        join (
+          select mc.ba_number, max(coalesce(mc.updated_date, mc.created_date)) ts
+          from material_certificates mc
+          where mc.ba_number in (select ba from status_ba)
+          group by mc.ba_number
+        ) b on b.ba_number = d.ba_number
+        left join map_qty m on m.sk = d.system_key and m.po = d.po_number
+          and m.li = ltrim(d.line_item::text, '0')
+        where d.gr_rejected_at is null
+          and d.po_number is not null
+        order by d.system_key, d.ba_number, d.po_number, ltrim(d.line_item::text, '0'), d.id desc
+      ),
+      -- The same PO line on several BAs of one system key is counted once, from the newest BA.
+      one_line as materialized (
+        select distinct on (sk, po, li) sk, po, li, qty
+        from ba_line
+        order by sk, po, li, ts desc nulls last, ba desc
+      ),
+      price as materialized (
+        select distinct on (po, ltrim(li::text, '0')) po, ltrim(li::text, '0') li, np
+        from t_tp_idr
+        order by po, ltrim(li::text, '0')
+      ),
+      line_val as materialized (
+        select l.sk, sum(l.qty * pr.np) a
+        from one_line l
+        left join price pr on pr.po = l.po and pr.li = l.li
+        group by l.sk
+      )
+      select k.sk, k.d, coalesce(lv.a, 0) a, k.wf, k.a_map
+      from keys k
+      left join line_val lv on lv.sk = k.sk;
       create index on t_matc_sk (sk);
     `)
   })
@@ -315,7 +438,7 @@ export async function collectPgSharedPipeline(client, opts) {
       .replace(/in \(select po from scope_po\)/g, 'in (select po from t_scope_po)')
       .replace(/not in \(select po from scope_po\)/g, 'not in (select po from t_scope_po)')
     const { rows } = await client.query(`
-      with fa as materialized (select sk, d, a from t_matc_sk where wf = 'completed'),
+      with fa as materialized (select sk, d, a_map a from t_matc_sk where wf = 'completed'),
       fa_ba as materialized (
         select distinct b.ba, b.sk from (
           select mc.ba_number ba, dd.system_key sk
@@ -347,8 +470,11 @@ export async function collectPgSharedPipeline(client, opts) {
         group by l.sk)
       select v, s, d, p, count(*) n, sum(a)::bigint a from (
         select ${vendorBySk('f.sk')} v, f.d d, sm.project_type::text p, f.a a,
-          case when g.sk is null then 'Not Sent' when g.err > 0 then 'ACK Error'
-               when g.ok = g.lines then 'ACK Success' when g.sent > 0 then 'Waiting ACK' else 'Not Sent' end s
+          case when g.sk is null then 'Not Sent'
+               when g.ok = g.lines and g.err = 0 then 'ACK Success'
+               when g.ok > 0 then 'Partial ACK'
+               when g.err > 0 then 'ACK Error'
+               when g.sent > 0 then 'Waiting ACK' else 'Not Sent' end s
         from fa f left join g on g.sk = f.sk left join sitelist_mt sm on sm.system_key = f.sk) x group by 1,2,3,4
     `)
     return rows
@@ -363,22 +489,23 @@ export async function collectPgSharedPipeline(client, opts) {
       union all
       select sk, v, d from t_mps_res;
       create index on t_patp_mps_sk (sk);
-
+    `)
+    await prepareMasterTrackerJson(client, {
+      keysSql: 'select sk as system_key from t_patp_mps_sk',
+      tableName: 't_mt_json',
+      log,
+    })
+    await client.query(`
       create temp table t_patp_need_all as
-      with la_sc as materialized (
-        select distinct on (la.system_key) la.system_key, btrim(la.scope_category) as scope_category
-        from list_acceptance la
-        where la.system_key in (select sk from t_patp_mps_sk) and coalesce(btrim(la.scope_category), '') <> ''
-        order by la.system_key, la.create_time desc nulls last),
-      sm_pt as materialized (
+      with sm_pt as materialized (
         select sm.system_key, sm.project_type
         from sitelist_mt sm
         where sm.system_key in (select sk from t_patp_mps_sk)),
       mt_sc as materialized (
-        select sm.system_key, nullif(btrim(sm.content_column -> 0 ->> 'scope_category'), '') as scope_category
-        from sitelist_mt sm
-        where sm.system_key in (select sk from t_patp_mps_sk except select system_key from la_sc)
-          and nullif(btrim(sm.content_column -> 0 ->> 'scope_category'), '') is not null),
+        select j.system_key, j.scope_category
+        from t_mt_json j
+        where j.system_key in (select sk from t_patp_mps_sk)
+          and j.scope_category is not null),
       mptc_n as materialized (select id, btrim(name) as nm from master_project_type_code),
       msa_n as materialized (select btrim(project_type) pt, btrim(scope_category) sc, fatp, patp from master_scope_acceptance)
       select m.sk, m.v, m.d, max(sm.project_type)::text p,
@@ -387,11 +514,10 @@ export async function collectPgSharedPipeline(client, opts) {
       from t_patp_mps_sk m
       join sm_pt sm on sm.system_key = m.sk
       left join mptc_n mptc on mptc.id = sm.project_type
-      left join la_sc on la_sc.system_key = m.sk
       left join mt_sc on mt_sc.system_key = m.sk
       left join msa_n msa
         on msa.pt = mptc.nm
-       and msa.sc = coalesce(la_sc.scope_category, mt_sc.scope_category)
+       and msa.sc = mt_sc.scope_category
       group by m.sk, m.v, m.d;
 
       create temp table t_fatp_need as select sk, v, d, p from t_patp_need_all where need_fatp;
@@ -444,22 +570,34 @@ export async function collectPgSharedPipeline(client, opts) {
   await exec('patpAll', async () => {
     const { rows } = await client.query(`
       with scope_tx as materialized (
-        select sk.system_key sk,
-          sum(case when p.quanty_mapping ~ ${numRe} then p.quanty_mapping::numeric * tp.np end) a
-        from t_sk sk
-        join t_patp_need n on n.sk = sk.system_key
-        join mapping_systemkey_po p on p.system_key = sk.system_key and p.transaction_id = sk.transaction_id
-        left join t_tp_idr tp on tp.po = p.po and tp.li = p.material_line_item
-        group by sk.system_key),
+        select sk, sum(case when quanty_mapping ~ ${numRe} then quanty_mapping::numeric * np end) a
+        from (
+          select sk.system_key sk, p.quanty_mapping, tp.np,
+            row_number() over (
+              partition by sk.system_key, p.po, p.material_line_item
+              order by p.id desc) rn
+          from t_sk sk
+          join t_patp_need n on n.sk = sk.system_key
+          join mapping_systemkey_po p on p.system_key = sk.system_key and p.transaction_id = sk.transaction_id
+          left join t_tp_idr tp on tp.po = p.po and tp.li = p.material_line_item
+        ) x
+        where rn = 1
+        group by sk),
       scope_res as materialized (
-        select p.system_key sk,
-          sum(case when p.quanty_mapping ~ ${numRe} then p.quanty_mapping::numeric * tp.np end) a
-        from mapping_systemkey_po p
-        join t_patp_need n on n.sk = p.system_key
-        left join t_tp_idr tp on tp.po = p.po and tp.li = p.material_line_item
-        where p.status_id in (1,2) and p.po in (select po from t_scope_po)
-          and not exists (select 1 from t_txsk where t_txsk.system_key = p.system_key)
-        group by p.system_key),
+        select sk, sum(case when quanty_mapping ~ ${numRe} then quanty_mapping::numeric * np end) a
+        from (
+          select p.system_key sk, p.quanty_mapping, tp.np,
+            row_number() over (
+              partition by p.system_key, p.po, p.material_line_item
+              order by p.id desc) rn
+          from mapping_systemkey_po p
+          join t_patp_need n on n.sk = p.system_key
+          left join t_tp_idr tp on tp.po = p.po and tp.li = p.material_line_item
+          where p.status_id in (1,2) and p.po in (select po from t_scope_po)
+            and not exists (select 1 from t_txsk where t_txsk.system_key = p.system_key)
+        ) x
+        where rn = 1
+        group by sk),
       scope_val as materialized (
         select sk, a from scope_tx
         union all
@@ -474,12 +612,19 @@ export async function collectPgSharedPipeline(client, opts) {
         select distinct on (po, material_line_item, system_key) po, material_line_item, system_key, quanty_mapping
         from mapping_systemkey_po where po in (select po_number from l)
         order by po, material_line_item, system_key, id desc),
-      tp_pv as materialized (
+      -- Latest price per PO line is chosen first. IDR is filtered afterwards so an older
+      -- IDR row cannot replace a newer row in another currency.
+      -- Filtering here also keeps the join estimate accurate and avoids a slow nested loop.
+      tp_latest as materialized (
         select distinct on (t.po_number, t.line_subline)
           t.po_number, t.line_subline, t.net_price, t.currency
         from transaction_po t
         where t.po_number in (select distinct po_number from l)
         order by t.po_number, t.line_subline, t.created_at desc, t.id desc),
+      tp_pv as materialized (
+        select po_number, line_subline, net_price, currency
+        from tp_latest
+        where upper(trim(coalesce(currency,''))) = 'IDR'),
       pv as materialized (
         select lp.sk, sum(
             case when l.mapping_po_sk_quantity ~ ${numRe} then least(l.mapping_po_sk_quantity::numeric,
@@ -487,9 +632,9 @@ export async function collectPgSharedPipeline(client, opts) {
             * case when tp.net_price ~ ${numRe} then tp.net_price::numeric end) a
         from t_latest_patp lp
         join l on l.acceptance_number = lp.an
-        left join mp on mp.po = l.po_number and mp.material_line_item = l.line_item and mp.system_key = lp.sk
+        join mp on mp.po = l.po_number and mp.material_line_item = l.line_item and mp.system_key = lp.sk
         join tp_pv tp on tp.po_number = l.po_number and tp.line_subline = l.line_item
-        where upper(trim(coalesce(tp.currency,''))) = 'IDR'
+        where l.po_number in (select po from t_scope_po)
         group by lp.sk)
       select 'patp' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
         select lp.v, lp.st s, lp.d, lp.p, coalesce(pv.a, 0) a
@@ -602,181 +747,71 @@ export async function collectPgSharedPipeline(client, opts) {
 
   // 6. CAC All (persists t_cac_b, t_cac_gr_match, t_cac_fa_match, t_cac_ba_sk for fusionAll)
   await exec('cacAll', async () => {
+    if (cacParallel) {
+      const result = await cacParallel
+      if (result.ok) {
+        try {
+          await importCacTables(client, result.tables)
+          return result.rows
+        } catch (e) {
+          log(`cacAll parallel import failed, running in this session: ${e.message}`)
+        }
+      } else {
+        log(`cacAll parallel failed, running in this session: ${result.error?.message}`)
+      }
+    }
     await client.query(`
-      create temp table t_cac_scoped_ba as
-      select ba from (
-        select x.ba_number ba,
-          bool_or(x.po_number in (select po from t_scope_po)) has_in,
-          bool_or(x.po_number is not null and x.po_number not in (select po from t_scope_po)) has_out
-        from acceptance_certificate_detail x group by 1) t
-      where has_in and not has_out;
-      create index on t_cac_scoped_ba (ba);
-
-      create temp table t_cac_ba_sk_all as
-      select distinct d.system_key sk, h.ba_number ba, nullif(h.vendor_code,'') v,
-        coalesce(h.updated_at, h.created_at) ts
-      from acceptance_certificate_detail d
-      join t_cac_scoped_ba s on s.ba = d.ba_number
-      join acceptance_certificate_header h on h.ba_number = d.ba_number
-      where d.system_key is not null and d.system_key <> '';
-      create index on t_cac_ba_sk_all (ba);
-      create index on t_cac_ba_sk_all (sk);
-
-      create temp table t_cac_wf as
-      select distinct on (w.entity_id) w.entity_id ba, w.status wf
-      from workflow_instances w
-      where w.entity_type = 'acceptance_certificates' and w.entity_id in (select ba from t_cac_ba_sk_all)
-      order by w.entity_id, w.version desc, w.id desc;
-      create index on t_cac_wf (ba);
-
-      create temp table t_cac_latest as
-      with sk_status as materialized (
-        select b.sk, max(b.v) v, ${dt('max(b.ts)')} d,
-          case when bool_or(w.wf = 'completed') then 'completed'
-               when bool_or(w.wf = 'in_progress') then 'in_progress'
-               when bool_or(w.wf = 'rejected') then 'rejected'
-               else null end wf
-        from t_cac_ba_sk_all b left join t_cac_wf w on w.ba = b.ba
-        group by b.sk),
-      preferred as materialized (
-        select distinct on (b.sk) b.sk, b.ba
-        from t_cac_ba_sk_all b left join t_cac_wf w on w.ba = b.ba
-        order by b.sk,
-          case w.wf when 'completed' then 0 when 'in_progress' then 1 when 'rejected' then 2 else 3 end,
-          b.ts desc nulls last, b.ba desc),
-      det as materialized (
-        select d.id, p.sk, d.mapping_id, d.po_number, d.line_item, d.network_header
-        from preferred p
-        join acceptance_certificate_detail d on d.ba_number = p.ba and d.system_key = p.sk),
-      mp as materialized (
-        select d.id, m.quanty_mapping, m.po, m.material_line_item
-        from det d join mapping_systemkey_po m on m.id = d.mapping_id
-        where d.mapping_id is not null and ${isSvc('m')}
-        union all
-        select * from (
-          select distinct on (d.id) d.id, m.quanty_mapping, m.po, m.material_line_item
-          from det d
-          join mapping_systemkey_po m on m.po = d.po_number and m.material_line_item = d.line_item
-            and m.system_key = d.sk and m.network_header is not distinct from d.network_header
-          where d.mapping_id is null and ${isSvc('m')}
-          order by d.id, m.id desc) f),
-      tp as materialized (
-        select distinct on (t.po_number, t.line_subline) t.po_number, t.line_subline, t.net_price
-        from transaction_po t
-        join (select distinct po, material_line_item from mp) k
-          on k.po = t.po_number and k.material_line_item = t.line_subline
-        where upper(trim(coalesce(t.currency,''))) = 'IDR'
-        order by t.po_number, t.line_subline, t.created_at desc, t.id desc),
-      sk_val as materialized (
-        select d.sk, coalesce(sum(
-            case when mp.quanty_mapping ~ ${numRe} then mp.quanty_mapping::numeric end
-            * case when tp.net_price ~ ${numRe} then tp.net_price::numeric end), 0)::bigint a
-        from det d
-        join mp on mp.id = d.id
-        join tp on tp.po_number = mp.po and tp.line_subline = mp.material_line_item
-        group by d.sk)
-      select s.sk, s.v, s.d, sm.project_type::text p, coalesce(sv.a, 0) a, s.wf
-      from sk_status s
-      left join sk_val sv on sv.sk = s.sk
-      left join sitelist_mt sm on sm.system_key = s.sk;
-
-      create temp table t_cac_b as select sk, v, d, p, a from t_cac_latest where wf = 'completed';
-      create index on t_cac_b (sk);
-
-      create temp table t_cac_ba_done as
-      select distinct bsa.ba
-      from t_cac_ba_sk_all bsa
-      join t_cac_wf wf on wf.ba = bsa.ba and wf.wf = 'completed'
-      where bsa.sk in (select sk from t_cac_b);
-      create index on t_cac_ba_done (ba);
-
-      create temp table t_cac_ba_sk as
-      select distinct d.ba_number ba, d.system_key sk from acceptance_certificate_detail d
-      where d.ba_number in (select ba from t_cac_ba_done) and d.system_key is not null and d.system_key <> '';
-      create index on t_cac_ba_sk (ba);
-      create index on t_cac_ba_sk (sk);
-
-      create temp table t_cac_ba_po as
-      select distinct d.ba_number ba, d.po_number po from acceptance_certificate_detail d
-      where d.ba_number in (select ba from t_cac_ba_done) and d.po_number is not null;
-      create index on t_cac_ba_po (ba);
-      create index on t_cac_ba_po (po);
-
-      create temp table t_cac_gr_match as
-      with ba_patp as materialized (
-        select distinct bs.ba, la.acceptance_number an from t_cac_ba_sk bs
-        join list_acceptance la on la.system_key = bs.sk and la.acceptance_category = 'PATP'),
-      gr_i as materialized (
-        select i.id, nullif(trim(i.system_key),'') sk, i.po_numbers po, i.acceptance_number an, i.ba_reference br
-        from oracle_fusion_intinv_005_interface i
-        where coalesce(i.file_type,'') ilike 'service%' and coalesce(i.export_status,'') <> 'GATE_FILTERED')
-      select distinct i.id, bp.ba, i.an
-      from gr_i i join t_cac_ba_sk bs on bs.sk = i.sk join t_cac_ba_po bp on bp.ba = bs.ba and bp.po = i.po
-      union
-      select distinct i.id, p.ba, i.an from gr_i i join ba_patp p on i.an = p.an
-      union
-      select distinct i.id, p.ba, i.an from gr_i i join ba_patp p on i.br = p.an
-      union
-      select distinct i.id, bd.ba, i.an from gr_i i join t_cac_ba_done bd on i.an = bd.ba where i.sk is null
-      union
-      select distinct i.id, bd.ba, i.an from gr_i i join t_cac_ba_done bd on i.br = bd.ba where i.sk is null;
-      create index on t_cac_gr_match (id);
-      create index on t_cac_gr_match (ba);
-
-      create temp table t_cac_fa_match as
-      with gr_an as materialized (select distinct ba, an from t_cac_gr_match where an is not null),
-      fa_i as materialized (
-        select i.id, i.po_number po, i.receipt_number rn,
-          regexp_replace(regexp_replace(i.receipt_number, '_[0-9]+$', ''), '_v[0-9]+[.][0-9]+$', '') rs
-        from oracle_fusion_intppm_002_interface i
-        where coalesce(i.export_status,'') <> 'GATE_FILTERED'
-          and i.po_number in (select po from t_cac_ba_po))
-      select distinct f.id, g.ba
-      from fa_i f
-      join t_cac_ba_po bp on bp.po = f.po
-      join gr_an g on g.ba = bp.ba and (f.rn = g.an or f.rs = g.an);
-      create index on t_cac_fa_match (id);
-      create index on t_cac_fa_match (ba);
+      drop table if exists t_cac_in_ba, t_cac_scoped_ba, t_cac_ba_sk_all, t_cac_wf,
+        t_cac_latest, t_cac_b, t_cac_ba_done, t_cac_ba_sk, t_cac_ba_po,
+        t_cac_gr_match, t_cac_fa_match;
     `)
-    const { rows } = await client.query(`
-      with gr_ack as materialized (
-        select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
-        from oracle_fusion_intinv_005_ack a where a.interface_id_ref in (select id from t_cac_gr_match)
-        order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc),
-      gr_agg as materialized (
-        select bs.sk, count(distinct g.id) lines,
-          count(distinct g.id) filter (where k.ack_status = 'ERROR') err,
-          count(distinct g.id) filter (where k.ack_status = 'SUCCESS') ok
-        from t_cac_gr_match g
-        join t_cac_ba_sk bs on bs.ba = g.ba
-        left join gr_ack k on k.interface_id_ref = g.id
-        group by bs.sk),
-      fa_ack as materialized (
-        select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
-        from oracle_fusion_intppm_002_ack a where a.interface_id_ref in (select id from t_cac_fa_match)
-        order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc),
-      fa_agg as materialized (
-        select bs.sk, count(distinct f.id) lines,
-          count(distinct f.id) filter (where k.ack_status = 'ERROR') err,
-          count(distinct f.id) filter (where k.ack_status = 'SUCCESS') ok
-        from t_cac_fa_match f
-        join t_cac_ba_sk bs on bs.ba = f.ba
-        left join fa_ack k on k.interface_id_ref = f.id
-        group by bs.sk)
-      select 'cac' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
-        select v, ${wfLabel} s, d, p, a from t_cac_latest) x group by 2,3,4,5
-      union all select 'cacGr' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
-        select b.v, b.d, b.p, b.a, ${funnelStatus} s
-        from t_cac_b b left join gr_agg g on g.sk = b.sk) y group by 2,3,4,5
-      union all select 'cacFa' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
-        select b.v, b.d, b.p, b.a, ${funnelStatus} s
-        from t_cac_b b left join fa_agg g on g.sk = b.sk) z group by 2,3,4,5
-    `)
-    return rows
+    return collectCacAll(client, { dt, numRe, page1Svc, wfLabel, funnelStatus })
   })
 
   // 7. Fusion All (reuses PATP + CAC temp tables — zero duplicate scans)
   await exec('fusionAll', async () => {
+    await client.query(`
+      drop table if exists t_fusion_u;
+      create temp table t_fusion_u as
+      select x.sk, max(x.v) v, max(x.d) d, max(sm.project_type)::text p from (
+        select sk, v, d from t_patp_b
+        union all
+        select sk, v, d from t_cac_b) x
+      left join sitelist_mt sm on sm.system_key = x.sk
+      group by x.sk;
+      create index on t_fusion_u (sk);
+
+      drop table if exists t_fusion_gr_all;
+      create temp table t_fusion_gr_all as
+      select id, sk from t_patp_gr_i
+      union
+      select distinct g.id, bs.sk
+      from t_cac_gr_match g
+      join t_cac_ba_sk bs on bs.ba = g.ba;
+      create index on t_fusion_gr_all (id);
+
+      drop table if exists t_fusion_fa_all;
+      create temp table t_fusion_fa_all as
+      select id, sk from t_patp_fa
+      union
+      select distinct f.id, bs.sk
+      from t_cac_fa_match f
+      join t_cac_ba_sk bs on bs.ba = f.ba;
+      create index on t_fusion_fa_all (id);
+    `)
+    await prepareFusionLineValues(client, {
+      numRe,
+      isSvc,
+      universe: 't_fusion_u',
+      skTable: 't_sk',
+      priceTable: 't_tp_idr',
+      scopeTable: 't_scope_po',
+      patpTable: 't_patp_b',
+      cacTable: 't_cac_b',
+      cacDoneTable: 't_cac_ba_done',
+      grAll: 't_fusion_gr_all',
+      faAll: 't_fusion_fa_all',
+    })
     const { rows } = await client.query(`
       with u as materialized (
         select x.sk, max(x.v) v, max(x.d) d, max(sm.project_type)::text p from (
@@ -804,22 +839,10 @@ export async function collectPgSharedPipeline(client, opts) {
         where p.status_id in (1,2) and p.po in (select po from t_scope_po)
           and not exists (select 1 from t_sk sk where sk.system_key = p.system_key)
         group by p.system_key),
-      gr_cac as materialized (
-        select distinct g.id, bs.sk
-        from t_cac_gr_match g
-        join t_cac_ba_sk bs on bs.ba = g.ba),
-      fa_cac as materialized (
-        select distinct f.id, bs.sk
-        from t_cac_fa_match f
-        join t_cac_ba_sk bs on bs.ba = f.ba),
       gr_all as materialized (
-        select id, sk from t_patp_gr_i
-        union
-        select id, sk from gr_cac),
+        select id, sk from fl_gr_owned),
       fa_all as materialized (
-        select id, sk from t_patp_fa
-        union
-        select id, sk from fa_cac),
+        select id, sk from fl_fa_owned),
       gr_ack as materialized (
         select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
         from oracle_fusion_intinv_005_ack a where a.interface_id_ref in (select id from gr_all)
@@ -842,10 +865,53 @@ export async function collectPgSharedPipeline(client, opts) {
         from fa_all f
         left join fa_ack k on k.interface_id_ref = f.id
         group by f.sk),
-      ns as materialized (
-        select u.sk, u.v, u.d, u.p, coalesce(mv.a_svc, 0) a
+      u_line as materialized (
+        select u.sk,
+          bool_or(${isSvc('p')}) has_svc,
+          bool_or(not ${isSvc('p')}) has_mat
         from u
-        left join mps_val mv on mv.sk = u.sk
+        join t_sk sk on sk.system_key = u.sk
+        join mapping_systemkey_po p on p.system_key = sk.system_key and p.transaction_id = sk.transaction_id
+        group by u.sk),
+      gi_ok as materialized (
+        select distinct i.system_key sk
+        from oracle_fusion_intinv_006_interface i
+        join u on u.sk = i.system_key
+        where coalesce(i.export_status,'') <> 'GATE_FILTERED'
+          and exists (
+            select 1 from oracle_fusion_intinv_006_ack a
+            where a.interface_id_ref = i.id and a.ack_status = 'SUCCESS')),
+      gr_ready as materialized (
+        select u.sk,
+          case
+            when g.sk is not null then null
+            when not coalesce(l.has_svc, false) then 'Blocked: No service line'
+            when not coalesce(l.has_mat, false) and c.sk is null then 'Blocked: Awaiting CAC'
+            else null
+          end block
+        from u
+        left join u_line l on l.sk = u.sk
+        left join g_gr g on g.sk = u.sk
+        left join t_cac_b c on c.sk = u.sk),
+      fa_ready as materialized (
+        select u.sk,
+          case
+            when g.sk is not null then null
+            when coalesce(l.has_mat, false) and gi.sk is null then 'Blocked: Awaiting GI'
+            when coalesce(l.has_svc, false) and (gr.sk is null or gr.ok < gr.lines or gr.err > 0) then 'Blocked: Awaiting GR Service'
+            when not coalesce(l.has_mat, false) and not coalesce(l.has_svc, false) then 'Blocked: No asset line'
+            else null
+          end block
+        from u
+        left join u_line l on l.sk = u.sk
+        left join g_fa g on g.sk = u.sk
+        left join gi_ok gi on gi.sk = u.sk
+        left join g_gr gr on gr.sk = u.sk),
+      ns as materialized (
+        select u.sk, u.v, u.d, u.p, coalesce(lv.svc_src_a, 0) a
+        from u
+        left join fl_val lv on lv.sk = u.sk
+        join gr_ready r on r.sk = u.sk and r.block is null
         where not exists (select 1 from g_gr g where g.sk = u.sk)),
       ns_line as materialized (
         select ns.sk,
@@ -885,33 +951,55 @@ export async function collectPgSharedPipeline(client, opts) {
       ns_reason as materialized (
         select ns.sk, ns.v, ns.d, ns.p, ns.a,
           case
-            when not coalesce(l.has_svc, false) then 'No service line'
             when coalesce(l.has_out_po, false) then 'Non-Fusion PO'
             when exists (select 1 from t_sk sk where sk.system_key = ns.sk)
               and not coalesce(mf.mps_fa, false) then 'MPS not Fully Approved'
-            when not coalesce(l.has_mat, false)
-              and not exists (select 1 from t_cac_b c where c.sk = ns.sk)
-              then 'Awaiting CAC (service-only)'
             when coalesce(l.has_mat, false)
               and not exists (select 1 from t_patp_b p where p.sk = ns.sk)
-              and not exists (select 1 from ns_gi_ok g where g.sk = ns.sk)
+              and not exists (select 1 from t_cac_b c where c.sk = ns.sk)
               then 'Missing send gate'
             else 'Other / not yet exported'
           end s
         from ns
         left join ns_line l on l.sk = ns.sk
         left join ns_mps_fa mf on mf.sk = ns.sk)
-      select 'fusionGr' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
-        select u.v, u.d, u.p, coalesce(mv.a_svc, 0) a, ${funnelStatus} s
+      select 'fusionGr' k, v, s, d, p, count(*) n, coalesce(sum(a), 0)::bigint a,
+        coalesce(sum(ao), 0)::bigint ao, coalesce(sum(au), 0)::bigint au
+      from (
+        select u.v, u.d, u.p,
+          case
+            when st.s = 'ACK Success' then coalesce(lv.svc_ok_a, 0)
+            when st.s in ('Partial ACK', 'ACK Error', 'Waiting ACK') then coalesce(lv.svc_sent_a, 0)
+            else coalesce(lv.svc_src_a, 0)
+          end a,
+          case when st.s = 'Partial ACK' then coalesce(lv.svc_ok_a, 0) end ao,
+          case when st.s = 'Partial ACK' then coalesce(lv.svc_other_a, 0) end au,
+          st.s
         from u
-        left join mps_val mv on mv.sk = u.sk
-        left join g_gr g on g.sk = u.sk) x group by 2,3,4,5
-      union all select 'fusionFa' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
-        select u.v, u.d, u.p, coalesce(mv.a_all, 0) a, ${funnelStatus} s
+        left join fl_val lv on lv.sk = u.sk
+        left join gr_ready r on r.sk = u.sk
+        left join g_gr g on g.sk = u.sk
+        cross join lateral (select coalesce(r.block, ${funnelStatus}) s) st) x group by 2,3,4,5
+      union all select 'fusionFa' k, v, s, d, p, count(*) n, coalesce(sum(a), 0)::bigint a,
+        coalesce(sum(ao), 0)::bigint ao, coalesce(sum(au), 0)::bigint au
+      from (
+        select u.v, u.d, u.p,
+          case
+            when st.s = 'ACK Success' then coalesce(lv.fa_ok_a, 0)
+            when st.s in ('Partial ACK', 'ACK Error', 'Waiting ACK') then coalesce(lv.fa_sent_a, 0)
+            else coalesce(lv.fa_src_a, 0)
+          end a,
+          case when st.s = 'Partial ACK' then coalesce(lv.fa_ok_a, 0) end ao,
+          case when st.s = 'Partial ACK' then coalesce(lv.fa_other_a, 0) end au,
+          st.s
         from u
-        left join mps_val mv on mv.sk = u.sk
-        left join g_fa g on g.sk = u.sk) y group by 2,3,4,5
-      union all select 'fusionGrNotSent' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
+        left join fl_val lv on lv.sk = u.sk
+        left join fa_ready r on r.sk = u.sk
+        left join g_fa g on g.sk = u.sk
+        cross join lateral (select coalesce(r.block, ${funnelStatus}) s) st) y group by 2,3,4,5
+      union all select 'fusionGrNotSent' k, v, s, d, p, count(*) n, coalesce(sum(a), 0)::bigint a,
+        0::bigint ao, 0::bigint au
+      from (
         select v, s, d, p, a from ns_reason) z group by 2,3,4,5
     `)
     return rows

@@ -1,7 +1,20 @@
 export type Tone = 'ok' | 'wait' | 'bad' | 'neutral'
 
 /** Satu baris agregat: vendor × status × hari dibuat (`d` = YYYY-MM-DD; null = tanpa tanggal) × project_type (`p`). `x` hanya Baseline (jumlah site). `a` = nilai IDR. */
-export type Row = { v: string; s: string; t: Tone; n: number; d?: string | null; p?: string; x?: number; a?: number }
+export type Row = {
+  v: string
+  s: string
+  t: Tone
+  n: number
+  d?: string | null
+  p?: string
+  x?: number
+  a?: number
+  /** Partial ACK: Rp of sent lines whose latest ACK is SUCCESS. */
+  ao?: number
+  /** Partial ACK: Rp of sent lines whose latest ACK is not SUCCESS. */
+  au?: number
+}
 
 export type ModuleKey =
   | 'baseline'
@@ -44,7 +57,11 @@ export type SanitationSnapshot = {
     /** Populasi MPS+Reserved dengan a = service lines only (Rp of-Y CAC). */
     mpsService?: Row[]
     matcGr?: Row[]
+    /** Page 2 GR Material — MATC/BABT approved and GREEN Fully Approved. */
+    page2MatcGr?: Row[]
     patpGi?: Row[]
+    /** Page 2 GI Material — PATP/BAUT approved, including punchlist, plus send gates. */
+    page2Gi?: Row[]
     patpGr?: Row[]
     patpFa?: Row[]
     cacGr?: Row[]

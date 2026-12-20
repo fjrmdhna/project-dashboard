@@ -11,7 +11,7 @@ import { useSanitationReport } from '@/lib/sanitation-report/useSanitationReport
 
 type CardDef = {
   /** Snapshot module key, or optional funnel key stored outside ModuleKey. */
-  key: ModuleKey | 'matcGr' | 'patpGi' | 'patpGr' | 'patpFa' | 'fusionFa' | 'fusionGr'
+  key: ModuleKey | 'matcGr' | 'page2MatcGr' | 'patpGi' | 'page2Gi' | 'patpGr' | 'patpFa' | 'fusionFa' | 'fusionGr'
   title: string
   tone: ModuleCardTone
   hint: string
@@ -38,39 +38,39 @@ const NETGEAR_CARDS: CardDef[] = [
     excludeNotSent: true,
     /** of-Y locked to Page 1 MPS Fully Approved (same module rows). */
     ofFromPage1MpsFullyApproved: true,
-    hint: 'PMIS → Netgear outbound. Big number / Sent = Fully Approved keys with a real (non-backfill) export. The "of" number is Page 1 MPS Fully Approved minus Backfill (no ACK expected), so Sent + Not Sent = of. Backfill keys (file_name starts with backfill-) are excluded from of and listed separately under the card. ACK detail is on MPS Approved ACK.',
+    hint: 'PMIS → Netgear outbound, counted per system key. A key is Sent only when every sendable line (MPS status Fully Approved, quantity not zero) has a standing export. Partial Sent stays out of the big number. Backfill and Blocked keys stay out of the of total.',
   },
   {
     key: 'netgearMpsApprovedAck',
     title: 'MPS Approved ACK',
     tone: 'teal',
     /** Same outbound source as Sent; big number = received ACK only. */
-    hint: 'ACK for keys with a real (non-backfill) Netgear export. Backfill exports are excluded. Big number = ACK already received (Success + Error). "of" = Sent count from MPS Approved Sent. Breakdown still shows Waiting ACK.',
+    hint: 'ACK for keys whose sendable lines were all exported. Big number = ACK already received (Success + Error). Partial ACK means some lines succeeded and some did not. "of" = fully Sent keys.',
   },
   // After ACK: GREEN first, then MOS (ops order from Bari).
   {
     key: 'netgearTaggingGreen',
     title: 'Tagging GREEN',
     tone: 'orange',
-    hint: 'Netgear GREEN tagging (PO+line mapped to system key). Big number = keys that have GREEN and MPS Approved ACK Success. "of" = all keys with MPS ACK Success (same source as MPS Approved ACK). Normal GREEN statuses are for that Success slice; Anomaly rows = GREEN keys without MPS ACK Success (Waiting ACK / ACK Error / no export).',
+    hint: 'Netgear GREEN tagging for material, supporting material, and software. Big number = keys whose GREEN lines are Fully Approved and quantity is enough, with MPS ACK Success. "of" = those ACK Success keys that have GREEN lines. Other GREEN statuses stay in the list. Anomaly rows = GREEN without MPS ACK Success.',
   },
   {
     key: 'netgearTaggingMos',
     title: 'Tagging MOS',
     tone: 'violet',
-    hint: 'Netgear MOS tagging. Big number = system keys that have MOS and MPS Approved ACK Success. "of" = all keys with MPS ACK Success (same source as MPS Approved ACK). Normal MOS statuses are for that Success slice; Anomaly rows = MOS keys without MPS ACK Success (Waiting ACK / ACK Error / no export).',
+    hint: 'Netgear MOS tagging for material and supporting material only. Software and service are excluded. Big number = keys whose MOS quantity matches MPS and every line is finished. Cancelled is not finished. "of" = ACK Success keys that have MOS lines. Anomaly rows = MOS without MPS ACK Success.',
   },
 ]
 
 /** Fusion row: GR Material → Site Transfer → GI → GR Service → Fixed Asset. */
 const FUSION_CARDS: CardDef[] = [
   {
-    key: 'matcGr',
+    key: 'page2MatcGr',
     title: 'GR Material',
     tone: 'violet',
     excludeNotSent: true,
     showAmounts: true,
-    hint: 'Oracle Fusion INTINV-005 material files for Fully Approved MATC/BABT system keys. Rp = material-line MPS PO value only (qty × latest IDR net price). Status: Not Sent / Waiting ACK / ACK Success / ACK Error.',
+    hint: 'Oracle Fusion INTINV-005 material files. "of" = MATC/BABT Fully Approved keys whose material lines are GREEN Fully Approved. Blocked keys are listed separately. Big number = ACK Success + Waiting ACK + ACK Error. Partial ACK stays out of the big number and its Rp. Rp follows the BA Material Certificate lines that belong to each system key, using the GR quantity of those lines. ACK Success uses lines whose latest ACK is SUCCESS. Waiting ACK, ACK Error, and Partial ACK use lines that were sent. Partial ACK shows all sent lines, and its description separates the SUCCESS value from the value that is not SUCCESS. Not Sent and Blocked use BA lines that are still waiting.',
   },
   {
     key: 'siteTransfer',
@@ -78,15 +78,15 @@ const FUSION_CARDS: CardDef[] = [
     tone: 'orange',
     excludeNotSent: true,
     showAmounts: true,
-    hint: 'Oracle Fusion INTINV-007. Same rules as Page 1: universe = done exports ∪ Filter A queue. Not Sent = pass Filter A+B (ready to send). Waiting Site Transfer Eligibility = Filter A but fail Filter B. Rp = transfer qty × price (sent) or needy-line PO value (queue statuses).',
+    hint: 'Oracle Fusion INTINV-007. Dropped and Cancelled keys are excluded. MOS AF is required only for Bulk-to-site. "of" = keys ready to send or already sent. Waiting Site Transfer Eligibility is Blocked and stays out of of. Big number and Rp use ACK Success + Waiting ACK + ACK Error only. Sent statuses use the INTINV-007 lines that were sent, with the sent quantity. Partial ACK shows all sent lines, and its description separates the SUCCESS value from the value that is not SUCCESS. Not Sent and Blocked use the quantity that still needs transfer.',
   },
   {
-    key: 'patpGi',
+    key: 'page2Gi',
     title: 'GI Material',
     tone: 'cyan',
     excludeNotSent: true,
     showAmounts: true,
-    hint: 'Oracle Fusion INTINV-006 for Fully Approved PATP system keys. Rp = material-line MPS PO value only (qty × latest IDR net price on the latest MPS transaction). Status: Not Sent / Waiting ACK / ACK Success / ACK Error.',
+    hint: 'Oracle Fusion INTINV-006. "of" = PATP or BAUT approved keys, including Approved with Punchlist, that pass the GI send gates: material only, not Opex, MPS status 7 or 8, GI quantity enough, and Site Transfer ACK when required. Blocked keys stay out of of. Big number and Rp use the same sent statuses. Sent keys use the INTINV-006 lines of that system key and the GI quantity. ACK Success uses lines whose latest ACK is SUCCESS. Partial ACK shows all sent lines, and its description separates the SUCCESS value from the value that is not SUCCESS. Not Sent and Blocked use material lines on the PATP or BAUT acceptance of the system key, or on FATP when PATP or BAUT has no material line.',
   },
   {
     key: 'fusionGr',
@@ -94,7 +94,7 @@ const FUSION_CARDS: CardDef[] = [
     tone: 'teal',
     excludeNotSent: true,
     showAmounts: true,
-    hint: 'Oracle Fusion INTINV-005 service files for Fully Approved PATP ∪ CAC system keys (each key once). Service lines from both sources are merged, then rolled up per key (ACK Error > Waiting ACK > ACK Success > Not Sent). Click Not Sent for reason breakdown. Rp = service-line MPS PO value only. Page 1 PATP/CAC mini-funnels stay separate.',
+    hint: 'Oracle Fusion INTINV-005 service files. Mixed keys with an approved PATP may send. Service-only keys wait for CAC. Keys with no service line stay Blocked. Not Sent is only keys that may send now. Click Not Sent for the reason. Big number and Rp use the same sent statuses. Sent keys use the INTINV-005 service lines that were sent and the sent quantity. Not Sent and Blocked use service lines on the CAC or PATP acceptance that belong to the system key. Quantity is limited to the share of the system key. Partial ACK shows all sent lines, and its description separates the SUCCESS value from the value that is not SUCCESS.',
   },
   {
     key: 'fusionFa',
@@ -102,13 +102,11 @@ const FUSION_CARDS: CardDef[] = [
     tone: 'navy',
     excludeNotSent: true,
     showAmounts: true,
-    hint: 'Oracle Fusion INTPPM-002 for Fully Approved PATP ∪ CAC system keys (each key once). Lines from both sources are merged, then rolled up per key (ACK Error > Waiting ACK > ACK Success > Not Sent). Rp = full MPS transaction PO value (material + service). Page 1 PATP/CAC mini-funnels stay separate.',
+    hint: 'Oracle Fusion INTPPM-002. A key is in "of" only when its receipt is ready: GI ACK for material, GR Service ACK for service. Keys still waiting stay Blocked with the reason. Not Sent = ready but not yet recorded. Big number and Rp use the same sent statuses. Sent keys use the INTPPM-002 receipt lines linked to the system key. One PO line is counted once even when it has several serial numbers. Not Sent and Blocked use lines on the source acceptance of the system key. Partial ACK shows all sent lines, and its description separates the SUCCESS value from the value that is not SUCCESS.',
   },
 ]
 
 const NOT_SENT_LABELS = new Set(['Not Sent'])
-/** Site Transfer queue statuses excluded from big number / sent amount. */
-const ST_QUEUE_LABELS = new Set(['Not Sent', 'Waiting Site Transfer Eligibility'])
 const BACKFILL_LABEL = 'Backfill (no ACK expected)'
 /** Accept old snapshot label "Backfill" until refresh. */
 const isBackfillStatus = (label: string) => label === BACKFILL_LABEL || label === 'Backfill'
@@ -117,16 +115,24 @@ const NETGEAR_MPS_STATUSES = new Set([
   'ACK Success',
   'Waiting ACK',
   'ACK Error',
+  'Partial ACK',
+  'Partial Sent',
   'Backfill',
   BACKFILL_LABEL,
   'Not Sent',
 ])
 /** Real Sent / ACK funnel (excludes Backfill). */
-const NETGEAR_ACK_STATUSES = new Set(['ACK Success', 'Waiting ACK', 'ACK Error'])
+const NETGEAR_ACK_STATUSES = new Set(['ACK Success', 'Waiting ACK', 'ACK Error', 'Partial ACK'])
 /** ACK card big number: jawaban Netgear sudah masuk. */
 const NETGEAR_RECEIVED_ACK = new Set(['ACK Success', 'ACK Error'])
+/** Fusion big number: sudah terkirim, Partial ACK tidak ikut. */
+const FUSION_SENT_STATUSES = new Set(['ACK Success', 'Waiting ACK', 'ACK Error'])
 const ACK_SUCCESS = 'ACK Success'
 const TAGGING_ANOMALY_PREFIX = 'Anomaly:'
+const BLOCKED_PREFIX = 'Blocked'
+const TAGGING_DONE = 'Fully Approved'
+const isBlockedStatus = (label: string) =>
+  label.startsWith(BLOCKED_PREFIX) || label === 'Waiting Site Transfer Eligibility'
 /**
  * One-screen layout (laptop 1920x1080 @150% => ~1245x590 viewport in Firefox):
  * lg+  : Netgear 5 across + Fusion 5 across, each section shares the remaining height.
@@ -139,7 +145,15 @@ const FUSION_GRID =
 
 function rowsOf(snap: SanitationSnapshot, key: CardDef['key']): Row[] {
   const m = snap.modules as SanitationSnapshot['modules'] & Record<string, Row[] | undefined>
+  if (key === 'page2MatcGr') return m.page2MatcGr?.length ? m.page2MatcGr : (m.matcGr ?? [])
+  if (key === 'page2Gi') return m.page2Gi?.length ? m.page2Gi : (m.patpGi ?? [])
   return m[key] ?? []
+}
+
+function sumStatuses(statuses: { label: string; count: number; amount?: number }[], labels: Set<string>) {
+  return statuses
+    .filter((s) => labels.has(s.label))
+    .reduce((acc, s) => ({ count: acc.count + s.count, amount: acc.amount + (s.amount ?? 0) }), { count: 0, amount: 0 })
 }
 
 function Section({
@@ -193,8 +207,13 @@ function Section({
               (s) => s.label === ACK_SUCCESS,
             )?.count ?? 0
             const statuses = tag.statuses
-            const xCount = statuses
-              .filter((s) => !s.label.startsWith(TAGGING_ANOMALY_PREFIX))
+            const normal = statuses.filter((s) => !s.label.startsWith(TAGGING_ANOMALY_PREFIX))
+            const ofCount = normal.reduce((sum, s) => sum + s.count, 0)
+            const doneLabels = c.key === 'netgearTaggingMos'
+              ? new Set([TAGGING_DONE, 'Approved by PMIS Acceptance', 'Acceptance Fully Approved'])
+              : new Set([TAGGING_DONE])
+            const xCount = normal
+              .filter((s) => doneLabels.has(s.label))
               .reduce((sum, s) => sum + s.count, 0)
             const missing = rowsOf(snap, c.key).length === 0
             return (
@@ -207,13 +226,13 @@ function Section({
                 value={xCount}
                 unit="system key"
                 stackLabel={
-                  missing ? 'Awaiting snapshot refresh' : `with MPS ACK Success (of ${fmt(ackSuccessOf)})`
+                  missing ? 'Awaiting snapshot refresh' : `Fully Approved (of ${fmt(ofCount || ackSuccessOf)})`
                 }
                 dimmed={xCount === 0}
               >
                 <StatusBreakdown
                   statuses={statuses}
-                  total={tag.created}
+                  total={ofCount || tag.created}
                   title={c.title}
                   tall="compact"
                   showBarAmounts={false}
@@ -232,54 +251,57 @@ function Section({
             : null
           let statuses =
             c.ofFromPage1MpsFullyApproved || isNetgearMpsPair
-              ? a.statuses.filter((s) => NETGEAR_MPS_STATUSES.has(s.label))
-              : a.statuses
+              ? a.statuses.filter((s) => NETGEAR_MPS_STATUSES.has(s.label) || isBlockedStatus(s.label))
+              : a.statuses.map((s) =>
+                  s.label === 'Waiting Site Transfer Eligibility'
+                    ? { ...s, label: 'Blocked: Waiting Site Transfer Eligibility' }
+                    : s,
+                )
           let statusTotal =
             c.ofFromPage1MpsFullyApproved || isNetgearMpsPair ? (page1Fa ?? a.created) : a.created
-          // Not Sent = Page1 FA − (real Sent + Backfill).
-          if ((c.ofFromPage1MpsFullyApproved || isNetgearMpsPair) && page1Fa !== null) {
-            const accounted = statuses
-              .filter((s) => s.label !== 'Not Sent')
-              .reduce((sum, s) => sum + s.count, 0)
-            const notSent = Math.max(0, page1Fa - accounted)
-            const rest = statuses.filter((s) => s.label !== 'Not Sent')
-            statuses = notSent > 0 ? [...rest, { label: 'Not Sent', count: notSent, tone: 'wait' as const }] : rest
-          }
-          // Real Sent = non-backfill export only (ACK Success / Waiting / Error).
+          // Fully Sent = every sendable line exported. Partial Sent is not fully sent.
           const sentCount = statuses
             .filter((s) => NETGEAR_ACK_STATUSES.has(s.label))
             .reduce((sum, s) => sum + s.count, 0)
           const backfillCount = statuses
             .filter((s) => isBackfillStatus(s.label))
             .reduce((sum, s) => sum + s.count, 0)
-          // Sent card of-Y = FA − Backfill (Sent + Not Sent). ACK of-Y stays Sent.
+          const partialSent = statuses.find((s) => s.label === 'Partial Sent')
+          const blockedStatuses = statuses.filter((s) => isBlockedStatus(s.label))
+          const blockedCount = blockedStatuses.reduce((sum, s) => sum + s.count, 0)
+          // Sent card of-Y = sendable keys, without Backfill or Blocked.
           const ofCount =
-            c.key === 'netgearMpsApproved' && page1Fa !== null
-              ? Math.max(0, page1Fa - backfillCount)
+            c.key === 'netgearMpsApproved'
+              ? statuses
+                  .filter((s) => !isBackfillStatus(s.label) && !isBlockedStatus(s.label))
+                  .reduce((sum, s) => sum + s.count, 0)
               : statusTotal
           let xCount = c.excludeNotSent ? sentCount : a.created
           let sentStackLabel: string | undefined
           let sentAnomalyPrefix: string | undefined
 
           if (c.key === 'netgearMpsApproved') {
-            // Funnel = Sent + Not Sent (= of). Backfill listed separately (excluded from of).
             const notSent = statuses.find((s) => NOT_SENT_LABELS.has(s.label))
             statuses = [
               ...(sentCount > 0 ? [{ label: 'Sent', count: sentCount, tone: 'ok' as const }] : []),
+              ...(partialSent && partialSent.count > 0 ? [partialSent] : []),
               ...(notSent && notSent.count > 0 ? [notSent] : []),
               ...(backfillCount > 0
                 ? [{ label: BACKFILL_LABEL, count: backfillCount, tone: 'neutral' as const }]
                 : []),
+              ...blockedStatuses,
             ]
             statusTotal = ofCount
             xCount = sentCount
-            sentAnomalyPrefix = backfillCount > 0 ? 'Backfill' : undefined
+            sentAnomalyPrefix = undefined
             sentStackLabel =
-              backfillCount > 0
-                ? `excl. Backfill ${fmt(backfillCount)} · no ACK expected`
+              backfillCount > 0 || blockedCount > 0
+                ? [
+                    backfillCount > 0 ? `excl. Backfill ${fmt(backfillCount)}` : '',
+                    blockedCount > 0 ? `Blocked ${fmt(blockedCount)}` : '',
+                  ].filter(Boolean).join(' · ')
                 : undefined
           } else if (c.key === 'netgearMpsApprovedAck') {
-            // List = ACK funnel for real Sent only; big number = received only.
             statuses = statuses.filter((s) => NETGEAR_ACK_STATUSES.has(s.label))
             statusTotal = sentCount
             xCount = statuses
@@ -291,17 +313,21 @@ function Section({
           const isSentCard = c.key === 'netgearMpsApproved'
           const isAckCard = c.key === 'netgearMpsApprovedAck'
           const showRp = Boolean(c.showAmounts) && !missing
-          const notSentAmount = statuses
-            .filter((s) =>
-              c.key === 'siteTransfer' ? ST_QUEUE_LABELS.has(s.label) : NOT_SENT_LABELS.has(s.label),
-            )
-            .reduce((sum, s) => sum + (s.amount ?? 0), 0)
-          const ofAmount = a.amount
-          const sentAmount =
-            ofAmount !== undefined ? Math.max(0, ofAmount - notSentAmount) : undefined
-          const ofLabelBase = `of ${fmt(isAckCard ? sentCount : ofCount)}`
+          const eligibleStatuses = statuses.filter((s) => !isBlockedStatus(s.label) && !isBackfillStatus(s.label))
+          const fusionSent = sumStatuses(eligibleStatuses, FUSION_SENT_STATUSES)
+          if (!isSentCard && !isAckCard && c.excludeNotSent) {
+            xCount = fusionSent.count
+          }
+          const ofEligibleCount = isAckCard
+            ? sentCount
+            : isSentCard
+              ? ofCount
+              : eligibleStatuses.reduce((sum, s) => sum + s.count, 0)
+          const ofAmount = eligibleStatuses.reduce((sum, s) => sum + (s.amount ?? 0), 0)
+          const sentAmount = fusionSent.amount
+          const ofLabelBase = `of ${fmt(isAckCard || isSentCard ? (isAckCard ? sentCount : ofCount) : ofEligibleCount)}`
           const ofLabel =
-            showRp && ofAmount !== undefined ? `${ofLabelBase} · ${formatIdr(ofAmount)}` : ofLabelBase
+            showRp ? `${ofLabelBase} · ${formatIdr(ofAmount)}` : ofLabelBase
           return (
             <ModuleCard
               key={c.key}
@@ -327,12 +353,18 @@ function Section({
             >
               <StatusBreakdown
                 statuses={statuses}
-                total={statusTotal}
+                total={isSentCard || isAckCard ? statusTotal : ofEligibleCount}
                 title={c.title}
                 tall="compact"
                 showBarAmounts={showRp}
                 showAmountCol={showRp}
-                anomalyPrefix={sentAnomalyPrefix}
+                anomalyPrefix={
+                  isSentCard
+                    ? ['Backfill', BLOCKED_PREFIX]
+                    : !isAckCard && blockedCount > 0
+                      ? BLOCKED_PREFIX
+                      : sentAnomalyPrefix
+                }
                 statusDrilldowns={
                   c.key === 'fusionGr'
                     ? {

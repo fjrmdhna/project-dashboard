@@ -34,20 +34,18 @@ export const NR_2600_FTR_MILESTONE: HermesExtraMatrixMilestone = {
   label: "FTR",
 }
 
+/** Counted on main 13k scope (same sites as Matrix), not supplemental NR700 program rows. */
 export const NR_2600_READINESS_700_MILESTONE: HermesExtraMatrixMilestone = {
   key: "readiness700",
-  column: "ic_000040_af",
+  column: "readiness_700_af",
   label: "READINESS 700",
-  programReport: "NR700",
-  programReportMatch: "contains",
 }
 
+/** Counted on main 13k scope (same sites as Matrix), not supplemental NR700 program rows. */
 export const NR_2600_ACTIVATED_700_MILESTONE: HermesExtraMatrixMilestone = {
   key: "activated700",
-  column: "rfs_af",
+  column: "activation_700_af",
   label: "ACTIVATED 700",
-  programReport: "NR700",
-  programReportMatch: "contains",
 }
 
 export const NR_2600_MILESTONE_FIELDS: HermesMilestoneFields = {

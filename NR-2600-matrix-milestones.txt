@@ -5,8 +5,7 @@ SCOPE PROGRAM (program_report)
 ------------------------------
 | Scope              | Aturan program_report                          | Dipakai untuk                          |
 |--------------------|------------------------------------------------|----------------------------------------|
-| Program utama 13k  | Berisi "13k" (semua status WBS)                | Semua angka matrix kecuali 700         |
-| Program NR700      | Berisi "NR700" (contains)                      | Readiness 700 & Activated 700 saja     |
+| Program utama 13k  | Berisi "13k" (semua status WBS)                | Semua angka matrix (termasuk 700)      |
 
 
 TABEL MATRIX — LABEL, KOLOM SUMBER, & SCOPE
@@ -22,8 +21,8 @@ Site dihitung "selesai" jika kolom tanggal/status-nya sudah terisi (tidak kosong
 | 5  | READINESS 2600     | readiness_2600_af | 13k            |
 | 6  | ACTIVATED 2600     | activation_2600_af| 13k            |
 | 7  | FTR                | ftr_submit        | 13k            |
-| 8  | READINESS 700      | ic_000040_af      | NR700 (contains)|
-| 9  | ACTIVATED 700      | rfs_af            | NR700 (contains)|
+| 8  | READINESS 700      | readiness_700_af  | 13k            |
+| 9  | ACTIVATED 700      | activation_700_af | 13k            |
 | 10 | RFA                | ready_for_acpt_date | 13k          |
 | 11 | SSV Released       | rfc_approved      | 13k            |
 | 12 | FATP               | fatp_accepted_af  | 13k            |
@@ -33,8 +32,7 @@ Site dihitung "selesai" jika kolom tanggal/status-nya sudah terisi (tidak kosong
 | 16 | PAC                | pac_accepted_af   | 13k            |
 
 Catatan singkat:
-- INSTALL (13k) dan READINESS 700 (NR700) pakai kolom yang sama (ic_000040_af), tapi beda program.
-- ACTIVATED 700 memakai rfs_af pada program_report yang contain "NR700".
+- READINESS 700 / ACTIVATED 700 dihitung di scope 13k pakai kolom readiness_700_af / activation_700_af.
 - Label "SSV Released" = kolom rfc_approved.
 - Angka di layar = angka di export Excel (termasuk saat difilter).
 

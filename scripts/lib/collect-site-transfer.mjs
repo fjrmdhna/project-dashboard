@@ -54,6 +54,7 @@ export async function collectSiteTransferRows(client, opts) {
       create temp table st_scope_po as
       select po from (${scopePoSql}) s(po);
       create index on st_scope_po (po);
+      analyze st_scope_po;
 
       create temp table st_moving as
       with ${migSkCte}
@@ -69,6 +70,7 @@ export async function collectSiteTransferRows(client, opts) {
         and nullif(trim(m.current_subtask),'') is not null
         and nullif(trim(m.destination_subtask),'') is not null
         and trim(m.current_subtask) <> trim(m.destination_subtask)
+        and (m.status_id is null or m.status_id not in (16, 17))
         and not exists (select 1 from mig_sk x where x.sk = m.system_key);
       create index on st_moving (po, li);
       create index on st_moving (sk);
@@ -90,7 +92,9 @@ export async function collectSiteTransferRows(client, opts) {
       select m.*
       from st_moving m
       join fusion_line fl on fl.po = m.po and fl.li = m.li
-      join mos on mos.sk = m.sk;
+      left join mos on mos.sk = m.sk
+      where not (m.cur ilike 'Bulk.%' and m.dest not ilike 'Bulk.%')
+         or mos.sk is not null;
       create index on st_moving_mos (po);
       create index on st_moving_mos (mps_id);
       create index on st_moving_mos (sk);
@@ -423,31 +427,46 @@ export async function collectSiteTransferRows(client, opts) {
         and task_number ~* '^Bulk\\.'
       order by bulk_po_number, btrim(bulk_po_line_number), id desc;
 
+      create temp table st_need_wbs as
+      select distinct dest as wbs from st_lines where ok and nullif(dest, '') is not null
+      union
+      select distinct cur from st_lines where ok and nullif(cur, '') is not null;
+      create index on st_need_wbs (wbs);
+
+      -- Exact WBS uses the index. Padded values stay on the same btrim rule as before.
       create temp table st_ppm as
-      select distinct on (btrim(wbs_element))
-        btrim(wbs_element) as wbs, project_number as project
-      from oracle_fusion_intppm_001_interface
-      where wbs_element is not null
-        and (
-          btrim(wbs_element) in (select dest from st_lines where ok)
-          or btrim(wbs_element) in (select cur from st_lines where ok)
-        )
-      order by btrim(wbs_element), id desc;
+      select distinct on (wbs) wbs, project
+      from (
+        select i.wbs_element as wbs, i.project_number as project, i.id
+        from oracle_fusion_intppm_001_interface i
+        join st_need_wbs n on n.wbs = i.wbs_element
+        union all
+        select btrim(i.wbs_element), i.project_number, i.id
+        from oracle_fusion_intppm_001_interface i
+        where i.wbs_element is not null
+          and i.wbs_element <> btrim(i.wbs_element)
+          and btrim(i.wbs_element) in (select wbs from st_need_wbs)
+      ) x
+      order by wbs, id desc;
+
+      create temp table st_sk_org as
+      select distinct m.system_key as sk, i.inventory_organization as org,
+        ${projectOf('i.wbs_element')} as proj
+      from mapping_systemkey_po m
+      join oracle_fusion_intpur_007_interface i on i.po_number = m.po
+      where m.system_key in (select distinct sk from st_lines where ok)
+        and i.inventory_organization is not null;
+      create index on st_sk_org (sk);
 
       create temp table st_dest_org as
       select x.sk, x.dest,
         coalesce(
-          (select i.inventory_organization
-           from mapping_systemkey_po m
-           join oracle_fusion_intpur_007_interface i on i.po_number = m.po
-           where m.system_key = x.sk and i.inventory_organization is not null
-             and ${projectOf('i.wbs_element')} = ${projectOf('x.dest')}
+          (select o.org from st_sk_org o
+           where o.sk = x.sk and o.proj = ${projectOf('x.dest')}
            limit 1),
-          (select min(i.inventory_organization)
-           from mapping_systemkey_po m
-           join oracle_fusion_intpur_007_interface i on i.po_number = m.po
-           where m.system_key = x.sk and i.inventory_organization is not null
-           having count(distinct i.inventory_organization) = 1)
+          (select min(o.org) from st_sk_org o
+           where o.sk = x.sk
+           having count(distinct o.org) = 1)
         ) as dest_org
       from (select distinct sk, dest from st_lines where ok) x;
       create index on st_i016_bulk (po, li);
@@ -573,6 +592,8 @@ export async function collectSiteTransferRows(client, opts) {
         count(*) filter (where k.ack_status = 'SUCCESS') ok,
         count(*) filter (where k.ack_status = 'ERROR') err,
         sum(case when l.q::text ~ ${numRe} then l.q::numeric * pp.np end) a,
+        sum(case when l.q::text ~ ${numRe} and k.ack_status = 'SUCCESS' then l.q::numeric * pp.np end) ok_a,
+        sum(case when l.q::text ~ ${numRe} and k.ack_status is distinct from 'SUCCESS' then l.q::numeric * pp.np end) other_a,
         ${dt('max(l.ct)')} d
       from st_line l
       left join st_ack k on k.interface_id_ref = l.id
@@ -619,6 +640,19 @@ export async function collectSiteTransferRows(client, opts) {
       join st_ack_q k on k.interface_id_ref = l.id
       where k.ack_status = 'SUCCESS';
       create index on st_has_success (sk);
+
+      -- Partial ACK on keys that still have waiting lines uses the INTINV-007 lines already sent.
+      create temp table st_open_sent_val as
+      select l.sk,
+        coalesce(sum(case when s.q::text ~ ${numRe} then s.q::numeric * pp.np end), 0) a,
+        coalesce(sum(case when s.q::text ~ ${numRe} and k.ack_status = 'SUCCESS' then s.q::numeric * pp.np end), 0) ok_a,
+        coalesce(sum(case when s.q::text ~ ${numRe} and k.ack_status is distinct from 'SUCCESS' then s.q::numeric * pp.np end), 0) other_a
+      from st_line_q l
+      join st_sent007 s on s.id = l.id
+      left join st_ack_q k on k.interface_id_ref = l.id
+      left join st_po_price_sent pp on pp.po = s.po and pp.li = s.li
+      group by l.sk;
+      create index on st_open_sent_val (sk);
     `)
   })
 
@@ -632,7 +666,15 @@ export async function collectSiteTransferRows(client, opts) {
              when coalesce(g.err, 0) > 0 then 'ACK Error'
              else 'Waiting ACK' end as s,
         coalesce(g.d, to_char(current_date, 'YYYY-MM-DD')) as d,
-        coalesce(g.a, 0)::bigint as a,
+        case when coalesce(g.ok, 0) = coalesce(g.lines, 0) and coalesce(g.err, 0) = 0 and g.lines is not null
+               then coalesce(g.ok_a, 0)
+             else coalesce(g.a, 0) end::numeric as a,
+        case when coalesce(g.ok, 0) > 0
+                  and not (coalesce(g.ok, 0) = coalesce(g.lines, 0) and coalesce(g.err, 0) = 0)
+             then coalesce(g.ok_a, 0) end::numeric as ao,
+        case when coalesce(g.ok, 0) > 0
+                  and not (coalesce(g.ok, 0) = coalesce(g.lines, 0) and coalesce(g.err, 0) = 0)
+             then coalesce(g.other_a, 0) end::numeric as au,
         1 as n
       from st_done_sk sk
       left join st_agg g on g.sk = sk.sk
@@ -641,24 +683,36 @@ export async function collectSiteTransferRows(client, opts) {
       select r.sk, r.vc,
         case when h.sk is not null then 'Partial ACK' else 'Not Sent' end,
         coalesce(wv.d, to_char(current_date, 'YYYY-MM-DD')),
-        coalesce(wv.a, 0)::bigint, 1
+        case when h.sk is not null then coalesce(os.a, 0) else coalesce(wv.a, 0) end::numeric,
+        case when h.sk is not null then coalesce(os.ok_a, 0) end::numeric,
+        case when h.sk is not null then coalesce(os.other_a, 0) end::numeric,
+        1
       from st_ready_sk r
       left join st_has_success h on h.sk = r.sk
       left join st_wait_val wv on wv.sk = r.sk
+      left join st_open_sent_val os on os.sk = r.sk
       union all
       select w.sk, w.vc,
         case when h.sk is not null then 'Partial ACK' else 'Waiting Site Transfer Eligibility' end,
         coalesce(wv.d, to_char(current_date, 'YYYY-MM-DD')),
-        coalesce(wv.a, 0)::bigint, 1
+        case when h.sk is not null then coalesce(os.a, 0) else coalesce(wv.a, 0) end::numeric,
+        case when h.sk is not null then coalesce(os.ok_a, 0) end::numeric,
+        case when h.sk is not null then coalesce(os.other_a, 0) end::numeric,
+        1
       from st_waiting_sk w
       left join st_has_success h on h.sk = w.sk
       left join st_wait_val wv on wv.sk = w.sk
+      left join st_open_sent_val os on os.sk = w.sk
       where w.sk not in (select sk from st_ready_sk);
     `)
   })
 
   const { rows } = await client.query(`
-    select o.v, o.s, o.d, sm.project_type::text as p, count(*)::int as n, coalesce(sum(o.a), 0)::bigint as a
+    select o.v, o.s, o.d, sm.project_type::text as p, count(*)::int as n, coalesce(sum(o.a), 0)::bigint as a,
+      coalesce(sum(o.ao), 0)::bigint as ao,
+      case when o.s = 'Partial ACK'
+        then coalesce(sum(o.a), 0)::bigint - coalesce(sum(o.ao), 0)::bigint
+        else coalesce(sum(o.au), 0)::bigint end as au
     from st_out o
     left join sitelist_mt sm on sm.system_key = o.sk
     group by 1,2,3,4

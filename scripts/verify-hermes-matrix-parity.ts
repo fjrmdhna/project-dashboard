@@ -32,6 +32,8 @@ const sampleMainRows = [
     activation_2600_af: '2025-01-05',
     ftr_submit: '2025-01-06',
     rfc_approved: '2025-01-07',
+    readiness_700_af: '2025-01-08',
+    activation_700_af: '2025-01-09',
     site_id: 'SITE-001',
     site_name: 'Tower Alpha',
   },
@@ -42,28 +44,12 @@ const sampleMainRows = [
     imp_ttp: 'Bandung',
     region_circle: 'Java',
     caf_approved: '2025-01-01',
+    readiness_700_af: '2025-01-08',
+    // no activation_700_af → should not count as ACTIVATED 700
   },
 ]
 
-const sampleSupplementalRows = [
-  {
-    system_key: 'N1',
-    program_report: 'NR700 - NR700 (5G): Jakarta',
-    ic_000040_af: '2025-02-01',
-    rfs_af: '2025-02-02',
-  },
-  {
-    system_key: 'N2',
-    program_report: 'NR700 - NR700 (5G): Bandung',
-    // no milestone dates → should not count
-  },
-  {
-    system_key: 'N3',
-    program_report: 'Other Program',
-    ic_000040_af: '2025-02-03',
-    rfs_af: '2025-02-04',
-  },
-]
+const sampleSupplementalRows: Record<string, unknown>[] = []
 
 function testSearchParity() {
   assert(matchesHermesDashboardSearch(sampleMainRows[0], 'tower alpha'), 'search should match site_name')
@@ -99,12 +85,12 @@ function testMatrixStats() {
   assert(byLabel['READINESS 2600'] === 1, 'READINESS 2600 should count achieved rows in main scope')
   assert(byLabel['FTR'] === 1, 'FTR should count ftr_submit in main scope')
   assert(
-    byLabel['READINESS 700'] === 1,
-    'READINESS 700 should count NR700* ic_000040_af rows (contains match)'
+    byLabel['READINESS 700'] === 2,
+    'READINESS 700 should count readiness_700_af on main 13k rows'
   )
   assert(
     byLabel['ACTIVATED 700'] === 1,
-    'ACTIVATED 700 should count NR700* rfs_af rows (contains match)'
+    'ACTIVATED 700 should count activation_700_af on main 13k rows'
   )
   assert(byLabel['SSV Released'] === 1, 'SSV Released should use rfc_approved column')
 }

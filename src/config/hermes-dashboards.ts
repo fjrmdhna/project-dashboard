@@ -248,7 +248,8 @@ export const HERMES_DASHBOARD_NR_2600: HermesDashboardConfig = {
   exportPrefix: "nr-2600",
   mapCacheKey: "nr-2600-map-13k-all-status-v3",
   dataScope: NR_2600_PROGRAM_REPORT_SCOPE,
-  supplementalDataScopes: NR_2600_SUPPLEMENTAL_PROGRAM_REPORT_SCOPES,
+  // NR 700 matrix metrics use readiness_700_af / activation_700_af on the 13k rows
+  // (no separate supplemental NR700 program fetch).
   progressFilter: NR_2600_PROGRAM_REPORT_SCOPE,
   milestoneFields: NR_2600_MILESTONE_FIELDS,
   progressCurveFields: NR_2600_PROGRESS_CURVE_FIELDS,

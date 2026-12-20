@@ -1,6 +1,15 @@
 import { CORE_MODULES, type ModuleKey, type Row, type SanitationSnapshot, type Tone } from './types'
 
-export type StatusItem = { label: string; tone: Tone; count: number; amount?: number }
+export type StatusItem = {
+  label: string
+  tone: Tone
+  count: number
+  amount?: number
+  /** Partial ACK: value of sent lines with ACK Success. */
+  successAmount?: number
+  /** Partial ACK: value of sent lines that are not ACK Success. */
+  otherAmount?: number
+}
 export type Aggregated = { created: number; extra: number; statuses: StatusItem[]; amount?: number }
 
 /** Hijau (ok) dulu, lalu kuning (wait/neutral), lalu merah (bad) — selaras bar sanitation. */
@@ -47,6 +56,10 @@ export function aggregate(
     if (r.a !== undefined) {
       cur.amount = (cur.amount ?? 0) + r.a
       amount = (amount ?? 0) + r.a
+    }
+    if (r.ao !== undefined || r.au !== undefined) {
+      cur.successAmount = (cur.successAmount ?? 0) + (r.ao ?? 0)
+      cur.otherAmount = (cur.otherAmount ?? 0) + (r.au ?? 0)
     }
     map.set(r.s, cur)
   }

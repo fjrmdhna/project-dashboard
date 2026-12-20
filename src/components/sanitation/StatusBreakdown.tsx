@@ -24,9 +24,9 @@ function shortStatusLabel(label: string): string {
   if (label === 'Backfill (no ACK expected)') return 'Backfill · no ACK expected'
   if (label === 'Waiting Site Transfer Eligibility') return 'Waiting ST Eligibility'
   if (label.startsWith('Approved with Punchlist - ')) return `Punchlist · ${label.slice('Approved with Punchlist - '.length)}`
+  if (label.startsWith('Waiting Fully Implemented - ')) return `Fully Impl · ${label.slice('Waiting Fully Implemented - '.length)}`
   const prefixes = [
     'Acceptance Fully Approved - ',
-    'Waiting Fully Implemented - ',
     'Waiting for Approval - ',
     'Waiting For Approval - ',
   ]
@@ -59,7 +59,11 @@ function Row({
       <span className={`mt-0.5 h-1.5 w-1.5 shrink-0 rounded-full ${TONE_BG[s.tone]}`} aria-hidden />
       <span
         className={`min-w-0 flex-1 ${wrapLabel ? 'whitespace-normal break-words' : 'truncate'}`}
-        title={s.label}
+        title={
+          s.successAmount !== undefined
+            ? `${s.label}. SUCCESS lines: ${formatIdrFull(s.successAmount)}. Lines not yet SUCCESS: ${formatIdrFull(s.otherAmount ?? 0)}.`
+            : s.label
+        }
       >
         {shown}
         {onClick ? <span className="ml-0.5 text-teal-700">→</span> : null}
@@ -69,11 +73,25 @@ function Row({
       {showAmountCol && (
         <span
           className="w-[4.5rem] shrink-0 truncate text-right tabular-nums text-slate-600"
-          title={s.amount !== undefined ? formatIdrFull(s.amount) : undefined}
+          title={
+            s.amount !== undefined
+              ? s.successAmount !== undefined
+                ? `${formatIdrFull(s.amount)}. SUCCESS lines: ${formatIdrFull(s.successAmount)}. Lines not yet SUCCESS: ${formatIdrFull(s.otherAmount ?? 0)}.`
+                : formatIdrFull(s.amount)
+              : undefined
+          }
         >
           {s.amount !== undefined ? formatIdr(s.amount) : ''}
         </span>
       )}
+      {s.successAmount !== undefined ? (
+        <span
+          className="basis-full pl-3 text-[9px] leading-3 font-normal text-slate-500"
+          title={`SUCCESS lines: ${formatIdrFull(s.successAmount)}. Lines not yet SUCCESS: ${formatIdrFull(s.otherAmount ?? 0)}.`}
+        >
+          SUCCESS {formatIdr(s.successAmount)} · not SUCCESS {formatIdr(s.otherAmount ?? 0)}
+        </span>
+      ) : null}
     </>
   )
   if (onClick) {
@@ -82,7 +100,7 @@ function Row({
         <button
           type="button"
           onClick={onClick}
-          className="flex w-full min-w-0 items-start gap-1.5 rounded text-left text-[10px] leading-3 text-slate-700 hover:bg-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600"
+          className="flex w-full min-w-0 flex-wrap items-start gap-1.5 rounded text-left text-[10px] leading-3 text-slate-700 hover:bg-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600"
         >
           {body}
         </button>
@@ -90,7 +108,7 @@ function Row({
     )
   }
   return (
-    <li className={`${className} min-w-0 items-start gap-1.5 text-[10px] leading-3 text-slate-700`}>
+    <li className={`${className} min-w-0 flex-wrap items-start gap-1.5 text-[10px] leading-3 text-slate-700`}>
       {body}
     </li>
   )
@@ -184,7 +202,7 @@ export function StatusBreakdown({
   /** Override kolom Rp di list; default = ada amount di statuses. */
   showAmountCol?: boolean
   /** Prefiks label anomali — digroup di bawah daftar utama dengan heading Anomalies. */
-  anomalyPrefix?: string
+  anomalyPrefix?: string | string[]
   /** Optional click drilldown per status label (e.g. Not Sent → reason list). */
   statusDrilldowns?: Record<string, StatusDrilldown>
 }) {
@@ -213,8 +231,10 @@ export function StatusBreakdown({
   if (!total) return <p className="text-[10px] text-slate-500">No transactions for the selected vendors.</p>
 
   const showAmountCol = showAmountColProp ?? statuses.some((s) => s.amount !== undefined)
-  const main = anomalyPrefix ? statuses.filter((s) => !s.label.startsWith(anomalyPrefix)) : statuses
-  const anomalies = anomalyPrefix ? statuses.filter((s) => s.label.startsWith(anomalyPrefix)) : []
+  const anomalyPrefixes = anomalyPrefix ? (Array.isArray(anomalyPrefix) ? anomalyPrefix : [anomalyPrefix]) : []
+  const isGrouped = (label: string) => anomalyPrefixes.some((prefix) => label.startsWith(prefix))
+  const main = anomalyPrefixes.length ? statuses.filter((s) => !isGrouped(s.label)) : statuses
+  const anomalies = anomalyPrefixes.length ? statuses.filter((s) => isGrouped(s.label)) : []
   // Bar/% hanya dari funnel utama; anomali/backfill tidak menggelembungkan proporsi.
   const barStatuses = main
   const barTotal = Math.max(
@@ -345,7 +365,9 @@ export function StatusBreakdown({
       {anomalies.length > 0 && (
         <div className="shrink-0 space-y-0.5 border-t border-slate-100 pt-1">
           <p className="text-[9px] font-bold uppercase tracking-wider text-slate-500">
-            {anomalies.every((s) => s.label.startsWith('Backfill')) ? 'Excluded' : 'Anomalies'}
+            {anomalies.every((s) => s.label.startsWith('Backfill') || s.label.startsWith('Blocked'))
+              ? 'Excluded'
+              : 'Anomalies'}
           </p>
           <ul className="space-y-0.5">
             {anomalies.map((s) => (
