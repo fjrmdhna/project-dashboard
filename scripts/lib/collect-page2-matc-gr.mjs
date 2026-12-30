@@ -16,6 +16,8 @@
  */
 import { createScopedOkx } from './collect-okx.mjs'
 import { normalizeErrorSql } from './error-normalize.mjs'
+import { FUNNEL_STATUS_PARTIAL } from './page2-rules.mjs'
+import { GATE_FAIL_SQL } from './fusion-pmis.mjs'
 
 export async function collectPage2MatcGrRows(client, opts) {
   const { scopePoSql, numRe, isSvc, greenSvc, zeroQtySql, dt, log = () => {}, onErrorRows } = opts
@@ -44,6 +46,7 @@ export async function collectPage2MatcGrRows(client, opts) {
       drop table if exists gr_ba_line;
       drop table if exists gr_sent_line;
       drop table if exists gr_line_val;
+      drop table if exists gr_fail;
 
       create temp table gr_scope_po as
       select po from (${scopePoSql}) s(po);
@@ -252,6 +255,15 @@ export async function collectPage2MatcGrRows(client, opts) {
       group by l.sk;
       create index on gr_g (sk);
 
+      create temp table gr_fail as
+      select distinct fb.sk
+      from oracle_fusion_intinv_005_interface i
+      join gr_fa_ba fb on fb.ba = i.ba_number
+      where ${GATE_FAIL_SQL('i')}
+        and coalesce(i.file_type, '') not ilike 'service%'
+        and coalesce(i.file_type, '') not ilike '%reversal%';
+      create index on gr_fail (sk);
+
       create temp table gr_line_val as
       select f.sk,
         coalesce(ba.a, 0) ba_a,
@@ -296,29 +308,27 @@ export async function collectPage2MatcGrRows(client, opts) {
       select ven.v, f.d, sm.project_type::text p,
         case
           when st.s = 'ACK Success' then coalesce(lv.ok_a, 0)
-          when st.s in ('Partial ACK', 'ACK Error', 'Waiting ACK') then coalesce(lv.sent_a, 0)
-          when st.s = 'Not Sent' and g.sk is not null then coalesce(lv.ba_unsent_a, 0)
+          when st.s in ('Partial Success', 'Error', 'Waiting ACK') then coalesce(lv.sent_a, 0)
+          when st.s = 'Generating' and g.sk is not null then coalesce(lv.ba_unsent_a, 0)
           else coalesce(lv.ba_a, 0)
         end a,
-        case when st.s = 'Partial ACK' then coalesce(lv.ok_a, 0) end ao,
-        case when st.s = 'Partial ACK' then coalesce(lv.not_ok_a, 0) end au,
+        case when st.s = 'Partial Success' then coalesce(lv.ok_a, 0) end ao,
+        case when st.s = 'Partial Success' then coalesce(lv.not_ok_a, 0) end au,
         st.s
       from gr_fa f
       left join gr_green gr on gr.sk = f.sk
       left join gr_g g on g.sk = f.sk
+      left join gr_fail gf on gf.sk = f.sk
       left join gr_line_val lv on lv.sk = f.sk
       left join gr_vendor ven on ven.sk = f.sk
       left join sitelist_mt sm on sm.system_key = f.sk
       cross join lateral (
         select case
-          when g.sk is not null then
-            case when g.ok = g.lines and g.err = 0 then 'ACK Success'
-                 when g.ok > 0 then 'Partial ACK'
-                 when g.err > 0 then 'ACK Error'
-                 when g.sent > 0 then 'Waiting ACK' else 'Not Sent' end
+          when g.sk is not null then ${FUNNEL_STATUS_PARTIAL}
+          when gf.sk is not null then 'Generate Failure'
           when coalesce(gr.mat_lines, 0) = 0 then 'Blocked: No material line'
           when not coalesce(gr.green_ok, false) then 'Blocked: GREEN not Fully Approved'
-          else 'Not Sent'
+          else 'Generating'
         end s
       ) st
     ) x group by 1, 2, 3, 4
@@ -329,11 +339,8 @@ export async function collectPage2MatcGrRows(client, opts) {
       with sk_st as (
         select f.sk, ven.v, f.d, sm.project_type::text p,
           case
-            when g.sk is not null then
-              case when g.ok = g.lines and g.err = 0 then null
-                   when g.ok > 0 then 'Partial ACK'
-                   when g.err > 0 then 'ACK Error'
-                   else null end
+            when g.sk is not null and (${FUNNEL_STATUS_PARTIAL}) in ('Error', 'Partial Success')
+              then ${FUNNEL_STATUS_PARTIAL}
             else null
           end ss
         from gr_fa f

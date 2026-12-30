@@ -16,6 +16,7 @@
  * }} opts
  */
 import { normalizeErrorSql } from './error-normalize.mjs'
+import { GATE_FAIL_SQL } from './fusion-pmis.mjs'
 
 export async function collectPage2GiRows(client, opts) {
   const { scopePoSql, numRe, isSvc, zeroQtySql, qtySql, acceptedSql, funnelStatus, dt, log = () => {}, onErrorRows } = opts
@@ -37,6 +38,7 @@ export async function collectPage2GiRows(client, opts) {
       drop table if exists gi_gate;
       drop table if exists gi_val;
       drop table if exists gi_g;
+      drop table if exists gi_fail;
       drop table if exists gi_sent;
 
       create temp table gi_scope_po as
@@ -186,6 +188,13 @@ export async function collectPage2GiRows(client, opts) {
       group by i.system_key;
       create index on gi_g (sk);
 
+      create temp table gi_fail as
+      select distinct coalesce(nullif(trim(i.system_key), ''), nullif(trim(i.mps_id), '')) sk
+      from oracle_fusion_intinv_006_interface i
+      where ${GATE_FAIL_SQL('i')}
+        and coalesce(nullif(trim(i.system_key), ''), nullif(trim(i.mps_id), '')) in (select sk from gi_acc);
+      create index on gi_fail (sk);
+
       -- Quantity belonging to the system key for each PO line.
       create temp table gi_map as
       select p.system_key sk, p.po, p.material_line_item li,
@@ -308,23 +317,25 @@ export async function collectPage2GiRows(client, opts) {
       select ven.v, a.d, sm.project_type::text p,
         case
           when st.s = 'ACK Success' then coalesce(lv.ok_a, 0)
-          when st.s in ('Partial ACK', 'ACK Error', 'Waiting ACK') then coalesce(lv.sent_a, 0)
+          when st.s in ('Partial Success', 'Error', 'Waiting ACK') then coalesce(lv.sent_a, 0)
           else coalesce(lv.src_a, 0)
         end a,
-        case when st.s = 'Partial ACK' then coalesce(lv.ok_a, 0) end ao,
-        case when st.s = 'Partial ACK' then coalesce(lv.other_a, 0) end au,
+        case when st.s = 'Partial Success' then coalesce(lv.ok_a, 0) end ao,
+        case when st.s = 'Partial Success' then coalesce(lv.other_a, 0) end au,
         st.s
       from gi_acc a
       left join gi_gate gate on gate.sk = a.sk
       left join gi_sent gs on gs.sk = a.sk
       left join gi_g g on g.sk = a.sk
+      left join gi_fail gf on gf.sk = a.sk
       left join gi_line_val lv on lv.sk = a.sk
       left join gi_vendor ven on ven.sk = a.sk
       left join sitelist_mt sm on sm.system_key = a.sk
       cross join lateral (
         select case
           when g.sk is not null then ${funnelStatus}
-          when coalesce(gate.eligible, false) or gs.sk is not null then 'Not Sent'
+          when gf.sk is not null then 'Generate Failure'
+          when coalesce(gate.eligible, false) or gs.sk is not null then 'Generating'
           when not coalesce(gate.has_mat, false) then 'Blocked: No material line'
           when not coalesce(gate.mps_ready, false) then 'Blocked: MPS not ready for GI'
           when coalesce(gate.wait_xfer, false) then 'Blocked: Waiting Site Transfer'
@@ -353,7 +364,7 @@ export async function collectPage2GiRows(client, opts) {
           ${normalizeErrorSql('i.error_message')} as s
         from sk_st ss
         join gi_iface i on i.sk = ss.sk
-        where ss.ss in ('ACK Error', 'Partial ACK')
+        where ss.ss in ('Error', 'Partial Success')
           and i.ack_status = 'ERROR'
       )
       select v, ss, s, d, p, count(*)::int n

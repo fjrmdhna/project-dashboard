@@ -14,6 +14,7 @@ import {
   formatIdr,
   type ExtraFilters,
 } from '@/lib/sanitation-report/aggregate'
+import { FUSION_SENT_STATUSES, fusionErrorSourceStatuses, remapFusionStatuses } from '@/lib/sanitation-report/fusion-status'
 import { MPS_CARD_HINT } from '@/lib/sanitation-report/hints'
 import type { ModuleKey, Row, SanitationSnapshot } from '@/lib/sanitation-report/types'
 import { useSanitationReport } from '@/lib/sanitation-report/useSanitationReport'
@@ -79,7 +80,7 @@ const FUSION_CARDS: CardDef[] = [
     tone: 'violet',
     excludeNotSent: true,
     showAmounts: true,
-    hint: 'Oracle Fusion INTINV-005 material files. "of" = MATC/BABT Fully Approved keys whose material lines are GREEN Fully Approved. Blocked keys are listed separately. Big number = ACK Success + Waiting ACK + ACK Error. Partial ACK stays out of the big number and its Rp. Rp follows the BA Material Certificate lines that belong to each system key, using the GR quantity of those lines. ACK Success uses lines whose latest ACK is SUCCESS. Waiting ACK, ACK Error, and Partial ACK use lines that were sent. Partial ACK shows all sent lines, and its description separates the SUCCESS value from the value that is not SUCCESS. Not Sent and Blocked use BA lines that are still waiting.',
+    hint: 'Oracle Fusion INTINV-005 material files. "of" = MATC/BABT Fully Approved keys whose material lines are GREEN Fully Approved. Blocked keys are listed separately. Big number = ACK Success + Waiting ACK + Error. Partial Success stays out of the big number and its Rp. Rp follows the BA Material Certificate lines that belong to each system key, using the GR quantity of those lines. ACK Success uses lines whose latest ACK is SUCCESS. Waiting ACK, Error, and Partial Success use lines that were sent. Partial Success shows all sent lines, and its description separates the SUCCESS value from the value that is not SUCCESS. Generating and Blocked use BA lines that are still waiting.',
   },
   {
     key: 'siteTransfer',
@@ -87,7 +88,7 @@ const FUSION_CARDS: CardDef[] = [
     tone: 'orange',
     excludeNotSent: true,
     showAmounts: true,
-    hint: 'Oracle Fusion INTINV-007. Dropped and Cancelled keys are excluded. MOS AF is required only for Bulk-to-site. "of" = keys ready to send or already sent. Waiting Site Transfer Eligibility is Blocked and stays out of of. Big number and Rp use ACK Success + Waiting ACK + ACK Error only. Sent statuses use the INTINV-007 lines that were sent, with the sent quantity. Partial ACK shows all sent lines, and its description separates the SUCCESS value from the value that is not SUCCESS. Not Sent and Blocked use the quantity that still needs transfer.',
+    hint: 'Oracle Fusion INTINV-007. Dropped and Cancelled keys are excluded. MOS AF is required only for Bulk-to-site. "of" = keys ready to send or already sent. Waiting Site Transfer Eligibility is Blocked and stays out of of. Big number and Rp use ACK Success + Waiting ACK + Error only. Sent statuses use the INTINV-007 lines that were sent, with the sent quantity. Partial Success shows all sent lines, and its description separates the SUCCESS value from the value that is not SUCCESS. Generating and Blocked use the quantity that still needs transfer.',
   },
   {
     key: 'page2Gi',
@@ -95,7 +96,7 @@ const FUSION_CARDS: CardDef[] = [
     tone: 'cyan',
     excludeNotSent: true,
     showAmounts: true,
-    hint: 'Oracle Fusion INTINV-006. "of" = PATP or BAUT approved keys, including Approved with Punchlist, that pass the GI send gates: material only, not Opex, MPS status 7 or 8, GI quantity enough, and Site Transfer ACK when required. Blocked keys stay out of of. Big number and Rp use the same sent statuses. Sent keys use the INTINV-006 lines of that system key and the GI quantity. ACK Success uses lines whose latest ACK is SUCCESS. Partial ACK shows all sent lines, and its description separates the SUCCESS value from the value that is not SUCCESS. Not Sent and Blocked use material lines on the PATP or BAUT acceptance of the system key, or on FATP when PATP or BAUT has no material line.',
+    hint: 'Oracle Fusion INTINV-006. "of" = PATP or BAUT approved keys, including Approved with Punchlist, that pass the GI send gates: material only, not Opex, MPS status 7 or 8, GI quantity enough, and Site Transfer ACK when required. Blocked keys stay out of of. Big number and Rp use ACK Success + Waiting ACK + Error. Sent keys use the INTINV-006 lines of that system key and the GI quantity. ACK Success uses lines whose latest ACK is SUCCESS. Partial Success shows all sent lines, and its description separates the SUCCESS value from the value that is not SUCCESS. Generating and Blocked use material lines on the PATP or BAUT acceptance of the system key, or on FATP when PATP or BAUT has no material line.',
   },
   {
     key: 'fusionGr',
@@ -103,7 +104,7 @@ const FUSION_CARDS: CardDef[] = [
     tone: 'teal',
     excludeNotSent: true,
     showAmounts: true,
-    hint: 'Oracle Fusion INTINV-005 service files. Mixed keys with an approved PATP may send. Service-only keys wait for CAC. Keys with no service line stay Blocked. Not Sent is only keys that may send now. Click Not Sent for the reason. Big number and Rp use the same sent statuses. Sent keys use the INTINV-005 service lines that were sent and the sent quantity. Not Sent and Blocked use service lines on the CAC or PATP acceptance that belong to the system key. Quantity is limited to the share of the system key. Partial ACK shows all sent lines, and its description separates the SUCCESS value from the value that is not SUCCESS.',
+    hint: 'Oracle Fusion INTINV-005 service files. Mixed keys with an approved PATP may send. Service-only keys wait for CAC. Keys with no service line stay Blocked. Generating is only keys that may send now. Click Generating for the reason. Big number and Rp use ACK Success + Waiting ACK + Error + GR selesai di SAP. Sent keys use the INTINV-005 service lines that were sent and the sent quantity. Generating and Blocked use service lines on the CAC or PATP acceptance that belong to the system key. Quantity is limited to the share of the system key. Partial Success shows all sent lines, and its description separates the SUCCESS value from the value that is not SUCCESS.',
   },
   {
     key: 'fusionFa',
@@ -111,7 +112,7 @@ const FUSION_CARDS: CardDef[] = [
     tone: 'navy',
     excludeNotSent: true,
     showAmounts: true,
-    hint: 'Oracle Fusion INTPPM-002. A key is in "of" only when its receipt is ready: GI ACK for material, GR Service ACK for service. Keys still waiting stay Blocked with the reason. Not Sent = ready but not yet recorded. Big number and Rp use the same sent statuses. Sent keys use the INTPPM-002 receipt lines linked to the system key. One PO line is counted once even when it has several serial numbers. Not Sent and Blocked use lines on the source acceptance of the system key. Partial ACK shows all sent lines, and its description separates the SUCCESS value from the value that is not SUCCESS.',
+    hint: 'Oracle Fusion INTPPM-002. A key is in "of" only when its receipt is ready: GI ACK for material, GR Service ACK for service. Keys still waiting stay Blocked with the reason. Generating = ready but not yet recorded. Big number and Rp use ACK Success + Waiting ACK + Error. Sent keys use the INTPPM-002 receipt lines linked to the system key. One PO line is counted once even when it has several serial numbers. Generating and Blocked use lines on the source acceptance of the system key. Partial Success shows all sent lines, and its description separates the SUCCESS value from the value that is not SUCCESS.',
   },
 ]
 
@@ -134,8 +135,6 @@ const NETGEAR_MPS_STATUSES = new Set([
 const NETGEAR_ACK_STATUSES = new Set(['ACK Success', 'Waiting ACK', 'ACK Error', 'Partial ACK'])
 /** ACK card big number: jawaban Netgear sudah masuk. */
 const NETGEAR_RECEIVED_ACK = new Set(['ACK Success', 'ACK Error'])
-/** Fusion big number: sudah terkirim, Partial ACK tidak ikut. */
-const FUSION_SENT_STATUSES = new Set(['ACK Success', 'Waiting ACK', 'ACK Error'])
 const ACK_SUCCESS = 'ACK Success'
 const TAGGING_ANOMALY_PREFIX = 'Anomaly:'
 const BLOCKED_PREFIX = 'Blocked'
@@ -261,7 +260,7 @@ function Section({
           let statuses =
             c.ofFromPage1MpsFullyApproved || isNetgearMpsPair
               ? a.statuses.filter((s) => NETGEAR_MPS_STATUSES.has(s.label) || isBlockedStatus(s.label))
-              : a.statuses.map((s) =>
+              : remapFusionStatuses(a.statuses).map((s) =>
                   s.label === 'Waiting Site Transfer Eligibility'
                     ? { ...s, label: 'Blocked: Waiting Site Transfer Eligibility' }
                     : s,
@@ -349,25 +348,42 @@ function Section({
           const cardErrorRows = errorRowsOf(c.key)
           const statusDrilldowns: Record<string, StatusDrilldown> = {}
           if (c.key === 'fusionGr') {
-            statusDrilldowns['Not Sent'] = {
-              title: 'GR Service · Not Sent reasons',
+            statusDrilldowns.Generating = {
+              title: 'GR Service · Generating reasons',
               statuses: aggregate(snap.modules.fusionGrNotSent ?? [], vendorSet, range, extraFilters).statuses,
               emptyHint: 'Awaiting snapshot refresh',
             }
+            statusDrilldowns['Not Sent'] = statusDrilldowns.Generating
           }
           if (
-            c.key === 'netgearMpsApprovedAck' ||
-            c.key === 'page2MatcGr' ||
-            c.key === 'siteTransfer' ||
-            c.key === 'page2Gi' ||
-            c.key === 'fusionGr' ||
-            c.key === 'fusionFa'
+            c.key === 'netgearMpsApprovedAck'
           ) {
             for (const errStatus of ['ACK Error', 'Partial ACK'] as const) {
               if (statuses.some((s) => s.label === errStatus)) {
                 statusDrilldowns[errStatus] = {
                   title: `${c.title} · ${errStatus}`,
                   statuses: aggregateErrorDetails(cardErrorRows, errStatus, vendorSet, range, extraFilters),
+                  emptyHint: 'Awaiting snapshot refresh (error details)',
+                  allowCopy: true,
+                }
+              }
+            }
+          }
+          if (
+            c.key === 'page2MatcGr' ||
+            c.key === 'siteTransfer' ||
+            c.key === 'page2Gi' ||
+            c.key === 'fusionGr' ||
+            c.key === 'fusionFa'
+          ) {
+            for (const errStatus of ['Error', 'Partial Success'] as const) {
+              if (statuses.some((s) => s.label === errStatus)) {
+                const sources = fusionErrorSourceStatuses(errStatus)
+                statusDrilldowns[errStatus] = {
+                  title: `${c.title} · ${errStatus}`,
+                  statuses: sources.flatMap((source) =>
+                    aggregateErrorDetails(cardErrorRows, source, vendorSet, range, extraFilters),
+                  ),
                   emptyHint: 'Awaiting snapshot refresh (error details)',
                   allowCopy: true,
                 }

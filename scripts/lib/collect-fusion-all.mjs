@@ -16,6 +16,7 @@
 import { createScopedOkx } from './collect-okx.mjs'
 import { prepareFusionLineValues } from './fusion-line-values.mjs'
 import { normalizeErrorSql } from './error-normalize.mjs'
+import { GATE_FAIL_SQL } from './fusion-pmis.mjs'
 
 export async function collectFusionAllRows(client, opts) {
   const { scopePoSql, numRe, isSvc, dt, funnelStatus, log = () => {}, onErrorRows } = opts
@@ -430,18 +431,84 @@ export async function collectFusionAllRows(client, opts) {
     })
     await client.query(`
       create temp table fx_gr_ack as
-      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status, a.error_message
-      from oracle_fusion_intinv_005_ack a
-      where a.interface_id_ref in (select id from fl_gr_owned)
-      order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc;
+      select interface_id_ref, ack_status, error_message from fl_gr_ack;
       create index on fx_gr_ack (interface_id_ref);
+
+      create temp table fx_sap_ok as
+      select po, li from fl_sap_ok;
+      create index on fx_sap_ok (po, li);
+
+      create temp table fx_gr_sap as
+      select id from fl_gr_sap;
+      create index on fx_gr_sap (id);
+
+      create temp table fx_svc_line as
+      select distinct u.sk, p.po, p.material_line_item::text li
+      from fx_u u
+      join fx_sk sk on sk.system_key = u.sk
+      join mapping_systemkey_po p on p.system_key = sk.system_key and p.transaction_id = sk.transaction_id
+      where ${isSvc('p')};
+      create index on fx_svc_line (sk);
+
+      create temp table fx_sap_done as
+      select l.sk
+      from fx_svc_line l
+      left join fx_sap_ok s on s.po = l.po and s.li = l.li
+      group by l.sk
+      having bool_and(s.po is not null);
+      create index on fx_sap_done (sk);
+
+      create temp table fx_gr_fail as
+      select distinct sk from (
+        select nullif(trim(i.system_key), '') sk
+        from oracle_fusion_intinv_005_interface i
+        where ${GATE_FAIL_SQL('i', { serviceHold: true })}
+          and coalesce(i.file_type, '') ilike 'service%'
+          and nullif(trim(i.system_key), '') in (select sk from fx_u)
+        union
+        select ba.sk
+        from fx_patp_an ba
+        join oracle_fusion_intinv_005_interface i
+          on i.acceptance_number = ba.an or i.ba_reference = ba.an
+        where ${GATE_FAIL_SQL('i', { serviceHold: true })}
+          and coalesce(i.file_type, '') ilike 'service%'
+        union
+        select bs.sk
+        from fx_ba_sk bs
+        join oracle_fusion_intinv_005_interface i
+          on i.acceptance_number = bs.ba or i.ba_reference = bs.ba or i.ba_number = bs.ba
+        where ${GATE_FAIL_SQL('i', { serviceHold: true })}
+          and coalesce(i.file_type, '') ilike 'service%'
+      ) x
+      where sk is not null;
+      create index on fx_gr_fail (sk);
+
+      create temp table fx_fa_fail as
+      select distinct sk from (
+        select ba.sk
+        from fx_patp_an ba
+        join oracle_fusion_intppm_002_interface i
+          on i.receipt_number = ba.an
+          or i.receipt_number like ba.an || '\\_%'
+        where ${GATE_FAIL_SQL('i')}
+        union
+        select bs.sk
+        from fx_ba_sk bs
+        join oracle_fusion_intppm_002_interface i
+          on i.receipt_number = bs.ba
+          or i.receipt_number like bs.ba || '\\_%'
+        where ${GATE_FAIL_SQL('i')}
+      ) x;
+      create index on fx_fa_fail (sk);
 
       create temp table fx_g_gr as
       select f.sk, count(distinct f.id) lines,
         count(distinct f.id) filter (where k.ack_status = 'ERROR') err,
         count(distinct f.id) filter (where k.ack_status = 'SUCCESS') ok
       from fl_gr_owned f
+      left join fx_gr_sap sap on sap.id = f.id
       left join fx_gr_ack k on k.interface_id_ref = f.id
+      where sap.id is null
       group by f.sk;
       create index on fx_g_gr (sk);
 
@@ -500,7 +567,7 @@ export async function collectFusionAllRows(client, opts) {
         case
           when g.sk is not null then null
           when coalesce(l.has_mat, false) and gi.sk is null then 'Blocked: Awaiting GI'
-          when coalesce(l.has_svc, false) and (gr.sk is null or gr.ok < gr.lines or gr.err > 0) then 'Blocked: Awaiting GR Service'
+          when coalesce(l.has_svc, false) and sd.sk is null and (gr.sk is null or gr.ok < gr.lines or gr.err > 0) then 'Blocked: Awaiting GR Service'
           when not coalesce(l.has_mat, false) and not coalesce(l.has_svc, false) then 'Blocked: No asset line'
           else null
         end block
@@ -509,6 +576,7 @@ export async function collectFusionAllRows(client, opts) {
       left join fx_g_fa g on g.sk = u.sk
       left join gi_ok gi on gi.sk = u.sk
       left join fx_g_gr gr on gr.sk = u.sk
+      left join fx_sap_done sd on sd.sk = u.sk
     ),
     ns as (
       select u.sk, u.v, u.d, u.p, coalesce(lv.svc_src_a, 0) a
@@ -516,6 +584,7 @@ export async function collectFusionAllRows(client, opts) {
       left join fl_val lv on lv.sk = u.sk
       join gr_ready r on r.sk = u.sk and r.block is null
       where not exists (select 1 from fx_g_gr g where g.sk = u.sk)
+        and not exists (select 1 from fx_sap_done sd where sd.sk = u.sk)
     ),
     ns_line as (
       select ns.sk,
@@ -568,17 +637,28 @@ export async function collectFusionAllRows(client, opts) {
       select u.v, u.d, u.p,
         case
           when st.s = 'ACK Success' then coalesce(lv.svc_ok_a, 0)
-          when st.s in ('Partial ACK', 'ACK Error', 'Waiting ACK') then coalesce(lv.svc_sent_a, 0)
+          when st.s = 'GR selesai di SAP' then coalesce(nullif(lv.svc_sent_a, 0), lv.svc_src_a, 0)
+          when st.s in ('Partial Success', 'Error', 'Waiting ACK') then coalesce(lv.svc_sent_a, 0)
           else coalesce(lv.svc_src_a, 0)
         end a,
-        case when st.s = 'Partial ACK' then coalesce(lv.svc_ok_a, 0) end ao,
-        case when st.s = 'Partial ACK' then coalesce(lv.svc_other_a, 0) end au,
+        case when st.s = 'Partial Success' then coalesce(lv.svc_ok_a, 0) end ao,
+        case when st.s = 'Partial Success' then coalesce(lv.svc_other_a, 0) end au,
         st.s
       from fx_u u
       left join fl_val lv on lv.sk = u.sk
       left join gr_ready r on r.sk = u.sk
       left join fx_g_gr g on g.sk = u.sk
-      cross join lateral (select coalesce(r.block, ${funnelStatus}) s) st
+      left join fx_sap_done sd on sd.sk = u.sk
+      left join fx_gr_fail gf on gf.sk = u.sk
+      cross join lateral (
+        select case
+          when sd.sk is not null then 'GR selesai di SAP'
+          when r.block is not null then r.block
+          when g.sk is not null then ${funnelStatus}
+          when gf.sk is not null then 'Generate Failure'
+          else ${funnelStatus}
+        end s
+      ) st
     ) x group by 2, 3, 4, 5
     union all
     select 'fusionFa' k, v, s, d, p, count(*)::int n, coalesce(sum(a), 0)::bigint a,
@@ -587,17 +667,25 @@ export async function collectFusionAllRows(client, opts) {
       select u.v, u.d, u.p,
         case
           when st.s = 'ACK Success' then coalesce(lv.fa_ok_a, 0)
-          when st.s in ('Partial ACK', 'ACK Error', 'Waiting ACK') then coalesce(lv.fa_sent_a, 0)
+          when st.s in ('Partial Success', 'Error', 'Waiting ACK') then coalesce(lv.fa_sent_a, 0)
           else coalesce(lv.fa_src_a, 0)
         end a,
-        case when st.s = 'Partial ACK' then coalesce(lv.fa_ok_a, 0) end ao,
-        case when st.s = 'Partial ACK' then coalesce(lv.fa_other_a, 0) end au,
+        case when st.s = 'Partial Success' then coalesce(lv.fa_ok_a, 0) end ao,
+        case when st.s = 'Partial Success' then coalesce(lv.fa_other_a, 0) end au,
         st.s
       from fx_u u
       left join fl_val lv on lv.sk = u.sk
       left join fa_ready r on r.sk = u.sk
       left join fx_g_fa g on g.sk = u.sk
-      cross join lateral (select coalesce(r.block, ${funnelStatus}) s) st
+      left join fx_fa_fail gf on gf.sk = u.sk
+      cross join lateral (
+        select case
+          when r.block is not null then r.block
+          when g.sk is not null then ${funnelStatus}
+          when gf.sk is not null then 'Generate Failure'
+          else ${funnelStatus}
+        end s
+      ) st
     ) y group by 2, 3, 4, 5
     union all
     select 'fusionGrNotSent' k, v, s, d, p, count(*)::int n, coalesce(sum(a), 0)::bigint a,
@@ -613,7 +701,7 @@ export async function collectFusionAllRows(client, opts) {
         select u.sk, u.v, u.d, u.p, (${funnelStatus}) as ss
         from fx_u u
         join fx_g_gr g on g.sk = u.sk
-        where (${funnelStatus}) in ('ACK Error', 'Partial ACK')
+        where (${funnelStatus}) in ('Error', 'Partial Success')
       ),
       sk_err as (
         select distinct ek.sk, ek.v, ek.ss, ek.d, ek.p,
@@ -632,7 +720,7 @@ export async function collectFusionAllRows(client, opts) {
         select u.sk, u.v, u.d, u.p, (${funnelStatus}) as ss
         from fx_u u
         join fx_g_fa g on g.sk = u.sk
-        where (${funnelStatus}) in ('ACK Error', 'Partial ACK')
+        where (${funnelStatus}) in ('Error', 'Partial Success')
       ),
       sk_err as (
         select distinct ek.sk, ek.v, ek.ss, ek.d, ek.p,

@@ -19,6 +19,8 @@
  * @returns {Promise<Array<{v:string|null,s:string,d:string,n:number,a:number}>>}
  */
 import { normalizeErrorSql } from './error-normalize.mjs'
+import { ACK_FILE_SQL, GATE_FAIL_SQL } from './fusion-pmis.mjs'
+import { FUNNEL_STATUS_PARTIAL } from './page2-rules.mjs'
 
 export async function collectSiteTransferRows(client, opts) {
   const {
@@ -112,6 +114,7 @@ export async function collectSiteTransferRows(client, opts) {
         trim(i.po) po, trim(i.material_line_item) li,
         nullif(trim(i.transfer_inv_task_oracle),'') dest,
         i.quantity_gi q, i.created_at ct,
+        nullif(trim(i.file_name), '') file_name,
         coalesce(i.export_status,'') export_status
       from oracle_fusion_intinv_007_interface i
       where i.record_status is null or i.record_status <> 'ERROR';
@@ -578,7 +581,7 @@ export async function collectSiteTransferRows(client, opts) {
   await step('sent_load', async () => {
     await client.query(`
       create temp table st_sent007 as
-      select id, mps_id, xref, po, li, q, ct
+      select id, mps_id, xref, po, li, q, ct, file_name
       from st_int007_raw
       where export_status <> 'GATE_FILTERED';
       create index on st_sent007 (mps_id);
@@ -622,17 +625,36 @@ export async function collectSiteTransferRows(client, opts) {
 
       create temp table st_line as
       select distinct on (mp.system_key, i.po, i.li)
-        i.id, mp.system_key sk, i.po, i.li, i.q, i.ct
+        i.id, mp.system_key sk, i.po, i.li, i.q, i.ct, i.file_name
       from st_sent007 i
       join mapping_systemkey_po mp on mp.mps_id = i.mps_id
       where mp.system_key in (select sk from st_done_sk)
       order by mp.system_key, i.po, i.li, i.id desc;
       create index on st_line (id);
 
-      create temp table st_ack as
+      create temp table st_ack_latest as
       select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status, a.error_message
-      from oracle_fusion_intinv_007_ack a where a.interface_id_ref in (select id from st_line)
+      from oracle_fusion_intinv_007_ack a
+      where a.interface_id_ref in (select id from st_line)
       order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc;
+      create index on st_ack_latest (interface_id_ref);
+
+      create temp table st_ack_cur as
+      select distinct a.interface_id_ref
+      from oracle_fusion_intinv_007_ack a
+      join st_line l on l.id = a.interface_id_ref
+      where l.file_name is not null
+        and ${ACK_FILE_SQL('a.source_file')} = l.file_name;
+      create index on st_ack_cur (interface_id_ref);
+
+      create temp table st_ack as
+      select l.id as interface_id_ref,
+        case when l.file_name is not null and c.interface_id_ref is null then null else a.ack_status end as ack_status,
+        case when l.file_name is not null and c.interface_id_ref is null then null else a.error_message end as error_message
+      from st_line l
+      left join st_ack_latest a on a.interface_id_ref = l.id
+      left join st_ack_cur c on c.interface_id_ref = l.id;
+      create index on st_ack (interface_id_ref);
 
       create temp table st_agg as
       select l.sk, count(*) lines,
@@ -669,17 +691,32 @@ export async function collectSiteTransferRows(client, opts) {
       create index on st_wait_mps (sk);
 
       create temp table st_line_q as
-      select distinct on (w.sk, s.po, s.li) s.id, w.sk
+      select distinct on (w.sk, s.po, s.li) s.id, w.sk, s.file_name
       from st_sent007 s
       join st_wait_mps w on w.mps_id = s.mps_id
       order by w.sk, s.po, s.li, s.id desc;
       create index on st_line_q (id);
 
-      create temp table st_ack_q as
+      create temp table st_ack_q_latest as
       select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status, a.error_message
       from oracle_fusion_intinv_007_ack a
       where a.interface_id_ref in (select id from st_line_q)
       order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc;
+
+      create temp table st_ack_q_cur as
+      select distinct a.interface_id_ref
+      from oracle_fusion_intinv_007_ack a
+      join st_line_q l on l.id = a.interface_id_ref
+      where l.file_name is not null
+        and ${ACK_FILE_SQL('a.source_file')} = l.file_name;
+
+      create temp table st_ack_q as
+      select l.id as interface_id_ref,
+        case when l.file_name is not null and c.interface_id_ref is null then null else a.ack_status end as ack_status,
+        case when l.file_name is not null and c.interface_id_ref is null then null else a.error_message end as error_message
+      from st_line_q l
+      left join st_ack_q_latest a on a.interface_id_ref = l.id
+      left join st_ack_q_cur c on c.interface_id_ref = l.id;
 
       create temp table st_has_success as
       select distinct l.sk
@@ -700,6 +737,20 @@ export async function collectSiteTransferRows(client, opts) {
       left join st_po_price_sent pp on pp.po = s.po and pp.li = s.li
       group by l.sk;
       create index on st_open_sent_val (sk);
+
+      create temp table st_fail as
+      select distinct mp.system_key sk
+      from st_int007_raw i
+      join mapping_systemkey_po mp on mp.mps_id = i.mps_id
+      where ${GATE_FAIL_SQL('i')}
+        and mp.system_key is not null and mp.system_key <> ''
+        and mp.po in (select po from st_scope_po)
+        and (
+          mp.system_key in (select sk from st_ready_sk)
+          or mp.system_key in (select sk from st_waiting_sk)
+        )
+        and mp.system_key not in (select sk from st_done_sk);
+      create index on st_fail (sk);
     `)
   })
 
@@ -707,20 +758,14 @@ export async function collectSiteTransferRows(client, opts) {
     await client.query(`
       create temp table st_out as
       select sk.sk, vs.v,
-        case when coalesce(g.ok, 0) = coalesce(g.lines, 0) and coalesce(g.err, 0) = 0 and g.lines is not null
-               then 'ACK Success'
-             when coalesce(g.ok, 0) > 0 then 'Partial ACK'
-             when coalesce(g.err, 0) > 0 then 'ACK Error'
-             else 'Waiting ACK' end as s,
+        ${FUNNEL_STATUS_PARTIAL} as s,
         coalesce(g.d, to_char(current_date, 'YYYY-MM-DD')) as d,
-        case when coalesce(g.ok, 0) = coalesce(g.lines, 0) and coalesce(g.err, 0) = 0 and g.lines is not null
+        case when ${FUNNEL_STATUS_PARTIAL} = 'ACK Success'
                then coalesce(g.ok_a, 0)
              else coalesce(g.a, 0) end::numeric as a,
-        case when coalesce(g.ok, 0) > 0
-                  and not (coalesce(g.ok, 0) = coalesce(g.lines, 0) and coalesce(g.err, 0) = 0)
+        case when ${FUNNEL_STATUS_PARTIAL} = 'Partial Success'
              then coalesce(g.ok_a, 0) end::numeric as ao,
-        case when coalesce(g.ok, 0) > 0
-                  and not (coalesce(g.ok, 0) = coalesce(g.lines, 0) and coalesce(g.err, 0) = 0)
+        case when ${FUNNEL_STATUS_PARTIAL} = 'Partial Success'
              then coalesce(g.other_a, 0) end::numeric as au,
         1 as n
       from st_done_sk sk
@@ -728,7 +773,9 @@ export async function collectSiteTransferRows(client, opts) {
       left join st_vendor_sk vs on vs.sk = sk.sk
       union all
       select r.sk, r.vc,
-        case when h.sk is not null then 'Partial ACK' else 'Not Sent' end,
+        case when h.sk is not null then 'Partial Success'
+             when gf.sk is not null then 'Generate Failure'
+             else 'Generating' end,
         coalesce(wv.d, to_char(current_date, 'YYYY-MM-DD')),
         case when h.sk is not null then coalesce(os.a, 0) else coalesce(wv.a, 0) end::numeric,
         case when h.sk is not null then coalesce(os.ok_a, 0) end::numeric,
@@ -736,11 +783,14 @@ export async function collectSiteTransferRows(client, opts) {
         1
       from st_ready_sk r
       left join st_has_success h on h.sk = r.sk
+      left join st_fail gf on gf.sk = r.sk
       left join st_wait_val wv on wv.sk = r.sk
       left join st_open_sent_val os on os.sk = r.sk
       union all
       select w.sk, w.vc,
-        case when h.sk is not null then 'Partial ACK' else 'Waiting Site Transfer Eligibility' end,
+        case when h.sk is not null then 'Partial Success'
+             when gf.sk is not null then 'Generate Failure'
+             else 'Waiting Site Transfer Eligibility' end,
         coalesce(wv.d, to_char(current_date, 'YYYY-MM-DD')),
         case when h.sk is not null then coalesce(os.a, 0) else coalesce(wv.a, 0) end::numeric,
         case when h.sk is not null then coalesce(os.ok_a, 0) end::numeric,
@@ -748,6 +798,7 @@ export async function collectSiteTransferRows(client, opts) {
         1
       from st_waiting_sk w
       left join st_has_success h on h.sk = w.sk
+      left join st_fail gf on gf.sk = w.sk
       left join st_wait_val wv on wv.sk = w.sk
       left join st_open_sent_val os on os.sk = w.sk
       where w.sk not in (select sk from st_ready_sk);
@@ -757,7 +808,7 @@ export async function collectSiteTransferRows(client, opts) {
   const { rows } = await client.query(`
     select o.v, o.s, o.d, sm.project_type::text as p, count(*)::int as n, coalesce(sum(o.a), 0)::bigint as a,
       coalesce(sum(o.ao), 0)::bigint as ao,
-      case when o.s = 'Partial ACK'
+      case when o.s = 'Partial Success'
         then coalesce(sum(o.a), 0)::bigint - coalesce(sum(o.ao), 0)::bigint
         else coalesce(sum(o.au), 0)::bigint end as au
     from st_out o
@@ -771,7 +822,7 @@ export async function collectSiteTransferRows(client, opts) {
         select o.sk, o.v, o.s as ss, o.d, sm.project_type::text as p
         from st_out o
         left join sitelist_mt sm on sm.system_key = o.sk
-        where o.s in ('ACK Error', 'Partial ACK')
+        where o.s in ('Error', 'Partial Success')
       ),
       sk_err as (
         select distinct ek.sk, ek.v, ek.ss, ek.d, ek.p,

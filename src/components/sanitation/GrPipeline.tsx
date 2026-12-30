@@ -6,9 +6,13 @@ import { formatIdr, formatIdrFull, pct, type StatusItem } from '@/lib/sanitation
 const GR = {
   success: 'ACK Success',
   waiting: 'Waiting ACK',
-  error: 'ACK Error',
-  partial: 'Partial ACK',
-  notSent: 'Not Sent',
+  error: 'Error',
+  errorOld: 'ACK Error',
+  partial: 'Partial Success',
+  partialOld: 'Partial ACK',
+  notSent: 'Generating',
+  notSentOld: 'Not Sent',
+  sap: 'GR selesai di SAP',
 } as const
 
 const isBlocked = (label: string) => label.startsWith('Blocked') || label === 'Waiting Site Transfer Eligibility'
@@ -36,22 +40,24 @@ function legMetrics(leg: FusionLeg, _total: number, basis: string, hasAmount: bo
   const total = eligible.reduce((sum, s) => sum + s.count, 0)
   const success = countOf(eligible, GR.success)
   const waiting = countOf(eligible, GR.waiting)
-  const error = countOf(eligible, GR.error)
-  const partial = countOf(eligible, GR.partial)
-  const notSent = countOf(eligible, GR.notSent)
+  const error = countOf(eligible, GR.error) + countOf(eligible, GR.errorOld)
+  const partial = countOf(eligible, GR.partial) + countOf(eligible, GR.partialOld)
+  const notSent = countOf(eligible, GR.notSent) + countOf(eligible, GR.notSentOld)
+  const sap = countOf(eligible, GR.sap)
   const blocked = leg.statuses.filter((s) => isBlocked(s.label)).reduce((sum, s) => sum + s.count, 0)
-  // Same sent set as Page 2: Partial ACK and Blocked stay out of the sent number.
-  const sent = success + waiting + error
-  const ackAmount = amountOfStatus(eligible, GR.success)
+  // Same sent set as Page 2: Partial Success and Blocked stay out of the sent number.
+  const sent = success + waiting + error + sap
+  const ackAmount = amountOfStatus(eligible, GR.success) + amountOfStatus(eligible, GR.sap)
   const detail = [
     `${leg.label} to Oracle Fusion (${leg.interfaceId}), of ${fmt(total)} ${basis}`,
     `Sent: ${fmt(sent)} (${pct(sent, total)} of ${basis})`,
     `ACK rate: ${pct(success, sent)} (ACK Success / Sent)`,
     `ACK Success: ${fmt(success)}`,
     `Waiting ACK: ${fmt(waiting)}`,
-    `ACK Error: ${fmt(error)}`,
-    `Partial ACK: ${fmt(partial)}`,
-    `Not sent: ${fmt(notSent)}`,
+    `Error: ${fmt(error)}`,
+    `Partial Success: ${fmt(partial)}`,
+    `Generating: ${fmt(notSent)}`,
+    ...(sap > 0 ? [`GR selesai di SAP: ${fmt(sap)}`] : []),
     ...(blocked > 0 ? [`Blocked: ${fmt(blocked)}`] : []),
     ...(hasAmount ? [`Value of ACK Success: ${formatIdrFull(ackAmount)}`] : []),
   ].join('\n')

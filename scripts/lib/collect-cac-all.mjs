@@ -3,6 +3,8 @@
  * The SQL is unchanged from the pipeline. It can run on its own connection
  * so it overlaps the PATP calculation.
  */
+import { GATE_FAIL_SQL, grServiceAckTableSql, sapOkTableSql } from './fusion-pmis.mjs'
+
 export async function collectCacAll(client, { dt, numRe, page1Svc, wfLabel, funnelStatus }) {
     await client.query(`
       create temp table t_cac_in_ba as
@@ -150,11 +152,42 @@ export async function collectCacAll(client, { dt, numRe, page1Svc, wfLabel, funn
       create index on t_cac_fa_match (id);
       create index on t_cac_fa_match (ba);
     `)
+    await client.query(grServiceAckTableSql('t_cac_gr_match', 't_cac_gr_ack'))
+    await client.query(sapOkTableSql('t_scope_po', 't_cac_sap_ok'))
+    await client.query(`
+      create temp table t_cac_gr_fail as
+      select distinct bs.sk
+      from t_cac_ba_sk bs
+      join oracle_fusion_intinv_005_interface i
+        on i.acceptance_number = bs.ba or i.ba_reference = bs.ba or i.ba_number = bs.ba
+      where ${GATE_FAIL_SQL('i', { serviceHold: true })}
+        and coalesce(i.file_type, '') ilike 'service%';
+      create index on t_cac_gr_fail (sk);
+
+      create temp table t_cac_fa_fail as
+      select distinct bs.sk
+      from t_cac_ba_sk bs
+      join oracle_fusion_intppm_002_interface i
+        on i.receipt_number = bs.ba or i.receipt_number like bs.ba || '\\_%'
+      where ${GATE_FAIL_SQL('i')};
+      create index on t_cac_fa_fail (sk);
+
+      create temp table t_cac_sap_done as
+      select l.sk
+      from (
+        select distinct b.sk, p.po, p.material_line_item::text li
+        from t_cac_b b
+        join mapping_systemkey_po p on p.system_key = b.sk
+        where ${page1Svc('p')}
+      ) l
+      left join t_cac_sap_ok s on s.po = l.po and s.li = l.li
+      group by l.sk
+      having bool_and(s.po is not null);
+      create index on t_cac_sap_done (sk);
+    `)
     const { rows } = await client.query(`
       with gr_ack as materialized (
-        select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
-        from oracle_fusion_intinv_005_ack a where a.interface_id_ref in (select id from t_cac_gr_match)
-        order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc),
+        select interface_id_ref, ack_status from t_cac_gr_ack),
       gr_agg as materialized (
         select bs.sk, count(distinct g.id) lines,
           count(distinct g.id) filter (where k.ack_status = 'ERROR') err,
@@ -178,11 +211,27 @@ export async function collectCacAll(client, { dt, numRe, page1Svc, wfLabel, funn
       select 'cac' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
         select v, ${wfLabel} s, d, p, a from t_cac_latest) x group by 2,3,4,5
       union all select 'cacGr' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
-        select b.v, b.d, b.p, b.a, ${funnelStatus} s
-        from t_cac_b b left join gr_agg g on g.sk = b.sk) y group by 2,3,4,5
+        select b.v, b.d, b.p, b.a,
+          case
+            when sd.sk is not null then 'GR selesai di SAP'
+            when g.sk is not null then ${funnelStatus}
+            when gf.sk is not null then 'Generate Failure'
+            else ${funnelStatus}
+          end s
+        from t_cac_b b
+        left join gr_agg g on g.sk = b.sk
+        left join t_cac_gr_fail gf on gf.sk = b.sk
+        left join t_cac_sap_done sd on sd.sk = b.sk) y group by 2,3,4,5
       union all select 'cacFa' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
-        select b.v, b.d, b.p, b.a, ${funnelStatus} s
-        from t_cac_b b left join fa_agg g on g.sk = b.sk) z group by 2,3,4,5
+        select b.v, b.d, b.p, b.a,
+          case
+            when g.sk is not null then ${funnelStatus}
+            when gf.sk is not null then 'Generate Failure'
+            else ${funnelStatus}
+          end s
+        from t_cac_b b
+        left join fa_agg g on g.sk = b.sk
+        left join t_cac_fa_fail gf on gf.sk = b.sk) z group by 2,3,4,5
     `)
   return rows
 }

@@ -25,12 +25,15 @@ export const QTY_SQL = (col, numRe) =>
 export const ACCEPTED_SQL = (alias) =>
   `(${alias}.status LIKE 'Acceptance Fully Approved%' OR ${alias}.status ILIKE 'Approved with Punchlist%')`
 
+/** Same order as PMIS legStatusSql for rows that were already sent. */
 export const FUNNEL_STATUS_PARTIAL = `case
-  when g.lines is null then 'Not Sent'
-  when coalesce(g.ok, 0) = g.lines and coalesce(g.err, 0) = 0 then 'ACK Success'
-  when coalesce(g.ok, 0) > 0 then 'Partial ACK'
-  when coalesce(g.err, 0) > 0 then 'ACK Error'
-  else 'Waiting ACK' end`
+  when g.lines is null then 'Generating'
+  when coalesce(g.err, 0) = g.lines and g.lines > 0 then 'Error'
+  when coalesce(g.err, 0) > 0 then 'Partial Success'
+  when coalesce(g.ok, 0) < g.lines then 'Waiting ACK'
+  else 'ACK Success' end`
+
+export const FUSION_ERROR_STATUSES_SQL = `('Error', 'Partial Success')`
 
 export const MOS_DONE_SQL = (col) =>
   `${col} IN ('Fully Approved', 'Approved by PMIS Acceptance', 'Acceptance Fully Approved')`

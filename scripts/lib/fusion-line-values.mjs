@@ -3,6 +3,7 @@
  * Values follow the lines on the source document that belong to each system key.
  * Sent keys use the lines that were sent.
  */
+import { grServiceAckTableSql, sapOkTableSql } from './fusion-pmis.mjs'
 
 /**
  * @param {import('pg').PoolClient} client
@@ -38,6 +39,12 @@ export async function prepareFusionLineValues(client, opts) {
     drop table if exists fl_gr_owned;
     drop table if exists fl_fa_owned;
     drop table if exists fl_val;
+    drop table if exists fl_gr_ack;
+    drop table if exists fl_gr_ack_raw;
+    drop table if exists fl_gr_ack_first;
+    drop table if exists fl_sap_ok;
+    drop table if exists fl_sap_ok_mv;
+    drop table if exists fl_gr_sap;
 
     create temp table fl_map as
     select p.system_key sk, p.po, p.material_line_item li,
@@ -209,6 +216,18 @@ export async function prepareFusionLineValues(client, opts) {
       );
     create index on fl_fa_owned (id);
     create index on fl_fa_owned (sk);
+  `)
+  await client.query(grServiceAckTableSql('fl_gr_owned', 'fl_gr_ack'))
+  await client.query(sapOkTableSql(scopeTable, 'fl_sap_ok'))
+  await client.query(`
+    create temp table fl_gr_sap as
+    select distinct f.id
+    from fl_gr_owned f
+    join oracle_fusion_intinv_005_interface i on i.id = f.id
+    join fl_sap_ok s
+      on s.li = i.line_item::text
+     and s.po = any(string_to_array(trim(coalesce(i.po_numbers, '')), ','));
+    create index on fl_gr_sap (id);
 
     create temp table fl_gr_line as
     select distinct on (
@@ -231,12 +250,8 @@ export async function prepareFusionLineValues(client, opts) {
       on m.sk = f.sk
      and m.po = coalesce(nullif(trim(i.po_number_oracle), ''), nullif(trim(i.po_numbers), ''))
      and m.li = coalesce(nullif(trim(i.material_line_item_oracle), ''), nullif(trim(i.line_item), ''))
-    left join (
-      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
-      from oracle_fusion_intinv_005_ack a
-      where a.interface_id_ref in (select id from fl_gr_owned)
-      order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc
-    ) k on k.interface_id_ref = f.id
+    left join fl_gr_ack k on k.interface_id_ref = f.id
+    where not exists (select 1 from fl_gr_sap sap where sap.id = f.id)
     order by f.sk,
       coalesce(nullif(trim(i.po_number_oracle), ''), nullif(trim(i.po_numbers), '')),
       ltrim(coalesce(nullif(trim(i.material_line_item_oracle), ''), nullif(trim(i.line_item), '')), '0'),

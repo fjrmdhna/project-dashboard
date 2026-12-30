@@ -41,6 +41,7 @@ import {
   SVC_SQL,
   ZERO_QTY_SQL,
 } from './lib/page2-rules.mjs'
+import { ACK_FILE_SQL, GATE_FAIL_SQL, grServiceAckCteSql } from './lib/fusion-pmis.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 function loadEnvFile(file) {
@@ -347,13 +348,13 @@ const PATP_QUERIES = (() => {
       from (
         select sk.system_key sk, p.quanty_mapping, tp.np,
           row_number() over (partition by sk.system_key, p.po, p.material_line_item order by p.id desc) rn
-        from sk
-        join patp_need n on n.sk = sk.system_key
-        join mapping_systemkey_po p on p.system_key = sk.system_key and p.transaction_id = sk.transaction_id
-        left join lateral (select t.net_price::numeric np from transaction_po t
-          where t.po_number = p.po and t.line_subline = p.material_line_item
-            and upper(trim(coalesce(t.currency,''))) = 'IDR' and t.net_price ~ ${NUM_RE}
-          order by t.created_at desc, t.id desc limit 1) tp on true
+      from sk
+      join patp_need n on n.sk = sk.system_key
+      join mapping_systemkey_po p on p.system_key = sk.system_key and p.transaction_id = sk.transaction_id
+      left join lateral (select t.net_price::numeric np from transaction_po t
+        where t.po_number = p.po and t.line_subline = p.material_line_item
+          and upper(trim(coalesce(t.currency,''))) = 'IDR' and t.net_price ~ ${NUM_RE}
+        order by t.created_at desc, t.id desc limit 1) tp on true
       ) x
       where rn = 1
       group by sk),
@@ -362,14 +363,14 @@ const PATP_QUERIES = (() => {
       from (
         select p.system_key sk, p.quanty_mapping, tp.np,
           row_number() over (partition by p.system_key, p.po, p.material_line_item order by p.id desc) rn
-        from mapping_systemkey_po p
-        join patp_need n on n.sk = p.system_key
-        left join lateral (select t.net_price::numeric np from transaction_po t
-          where t.po_number = p.po and t.line_subline = p.material_line_item
-            and upper(trim(coalesce(t.currency,''))) = 'IDR' and t.net_price ~ ${NUM_RE}
-          order by t.created_at desc, t.id desc limit 1) tp on true
-        where p.status_id in (1,2) and ${IN_PO('p.po')}
-          and not exists (select 1 from txsk where txsk.system_key = p.system_key)
+      from mapping_systemkey_po p
+      join patp_need n on n.sk = p.system_key
+      left join lateral (select t.net_price::numeric np from transaction_po t
+        where t.po_number = p.po and t.line_subline = p.material_line_item
+          and upper(trim(coalesce(t.currency,''))) = 'IDR' and t.net_price ~ ${NUM_RE}
+        order by t.created_at desc, t.id desc limit 1) tp on true
+      where p.status_id in (1,2) and ${IN_PO('p.po')}
+        and not exists (select 1 from txsk where txsk.system_key = p.system_key)
       ) x
       where rn = 1
       group by sk),
@@ -459,10 +460,7 @@ const PATP_QUERIES = (() => {
       select g.id, ba.sk from b_an ba join gr_src g on g.an = ba.an
       union
       select g.id, ba.sk from b_an ba join gr_src g on g.br = ba.an),
-    gr_ack as materialized (
-      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
-      from oracle_fusion_intinv_005_ack a where a.interface_id_ref in (select id from gr_i)
-      order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc),
+    ${grServiceAckCteSql('select id from gr_i', 'gr_ack')},
     gr_agg as materialized (
       select i.sk, count(*) lines,
         count(*) filter (where k.ack_status = 'ERROR') err,
@@ -640,7 +638,7 @@ const Q = {
         select sk, baseline_id, v, s, d from (
           select k.v as sk, b.baseline_id::text as baseline_id, nullif(b.vendor_code,'')::text v,
             regexp_replace(b.baseline_status, '\\s*:.*$', '')::text s,
-            ${DT('coalesce(b.update_time, b.create_time)')} d,
+        ${DT('coalesce(b.update_time, b.create_time)')} d,
             row_number() over (
               partition by k.v
               order by
@@ -649,7 +647,7 @@ const Q = {
                 b.baseline_id_time desc nulls last,
                 b.baseline_id desc
             ) rn
-          from baseline b cross join lateral json_array_elements_text(b.system_key) k(v)
+      from baseline b cross join lateral json_array_elements_text(b.system_key) k(v)
           where json_typeof(b.system_key) = 'array' and k.v <> ''
             and k.v in (select system_key from mpssk)
             and exists (
@@ -767,12 +765,12 @@ const Q = {
             select p.*, ${PAGE1_SVC('p')} svc, tp.np,
               row_number() over (partition by p.system_key, p.po, p.material_line_item order by p.id desc) rn,
               p.system_key sk
-            from mapping_systemkey_po p
-            left join lateral (select t.net_price::numeric np from transaction_po t where t.po_number = p.po and t.line_subline = p.material_line_item
-                and upper(trim(coalesce(t.currency,''))) = 'IDR' and t.net_price ~ ${NUM_RE}
-              order by t.created_at desc, t.id desc limit 1) tp on true
-            where p.status_id in (1,2) and ${IN_PO('p.po')} and p.system_key is not null and p.system_key <> ''
-              and not exists (select 1 from txsk where txsk.system_key = p.system_key)
+          from mapping_systemkey_po p
+          left join lateral (select t.net_price::numeric np from transaction_po t where t.po_number = p.po and t.line_subline = p.material_line_item
+              and upper(trim(coalesce(t.currency,''))) = 'IDR' and t.net_price ~ ${NUM_RE}
+            order by t.created_at desc, t.id desc limit 1) tp on true
+          where p.status_id in (1,2) and ${IN_PO('p.po')} and p.system_key is not null and p.system_key <> ''
+            and not exists (select 1 from txsk where txsk.system_key = p.system_key)
           ) r
           group by sk
           having count(*) filter (where not svc) > 0) x
@@ -833,7 +831,8 @@ const Q = {
       select i.id, nullif(trim(i.mps_id),'') mps_id,
         nullif(trim(i.transaction_reference_oracle),'') xref,
         trim(i.po) po, trim(i.material_line_item) li,
-        i.quantity_gi q, i.created_at ct
+        i.quantity_gi q, i.created_at ct,
+        nullif(trim(i.file_name), '') file_name
       from oracle_fusion_intinv_007_interface i
       where coalesce(i.export_status,'') <> 'GATE_FILTERED'
         and (i.record_status is null or i.record_status <> 'ERROR')
@@ -895,7 +894,7 @@ const Q = {
           union
           select distinct po from sent007
         )
-        and upper(trim(coalesce(t.currency,''))) = 'IDR' and t.net_price ~ ${NUM_RE}
+            and upper(trim(coalesce(t.currency,''))) = 'IDR' and t.net_price ~ ${NUM_RE}
       order by t.po_number, t.line_subline, t.created_at desc nulls last, t.id desc
     ),
     wait_val as materialized (
@@ -905,27 +904,41 @@ const Q = {
       left join po_price pp on pp.po = n.po and pp.li = n.li
       group by n.sk
     ),
-    st_line as materialized (
+      st_line as materialized (
       select distinct on (mp.system_key, i.po, i.li)
-        i.id, mp.system_key sk, i.po, i.li, i.q, i.ct
+        i.id, mp.system_key sk, i.po, i.li, i.q, i.ct, i.file_name
       from sent007 i
-      join mapping_systemkey_po mp on mp.mps_id = i.mps_id
+        join mapping_systemkey_po mp on mp.mps_id = i.mps_id
       where mp.system_key in (select sk from done_sk)
       order by mp.system_key, i.po, i.li, i.id desc
     ),
-    st_ack as materialized (
-      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
-      from oracle_fusion_intinv_007_ack a where a.interface_id_ref in (select id from st_line)
+      st_ack_latest as materialized (
+        select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
+        from oracle_fusion_intinv_007_ack a where a.interface_id_ref in (select id from st_line)
       order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc
     ),
-    st_agg as materialized (
-      select l.sk, count(*) lines,
-        count(*) filter (where k.ack_status = 'SUCCESS') ok,
-        count(*) filter (where k.ack_status = 'ERROR') err,
+      st_ack_cur as materialized (
+        select distinct a.interface_id_ref
+        from oracle_fusion_intinv_007_ack a
+        join st_line l on l.id = a.interface_id_ref
+        where l.file_name is not null
+          and ${ACK_FILE_SQL('a.source_file')} = l.file_name
+      ),
+      st_ack as materialized (
+        select l.id as interface_id_ref,
+          case when l.file_name is not null and c.interface_id_ref is null then null else a.ack_status end as ack_status
+        from st_line l
+        left join st_ack_latest a on a.interface_id_ref = l.id
+        left join st_ack_cur c on c.interface_id_ref = l.id
+    ),
+      st_agg as materialized (
+        select l.sk, count(*) lines,
+          count(*) filter (where k.ack_status = 'SUCCESS') ok,
+          count(*) filter (where k.ack_status = 'ERROR') err,
         sum(case when l.q::text ~ ${NUM_RE} then l.q::numeric * pp.np end) a,
-        ${DT('max(l.ct)')} d
-      from st_line l
-      left join st_ack k on k.interface_id_ref = l.id
+          ${DT('max(l.ct)')} d
+        from st_line l
+        left join st_ack k on k.interface_id_ref = l.id
       left join po_price pp on pp.po = l.po and pp.li = l.li
       group by l.sk
     ),
@@ -957,17 +970,13 @@ const Q = {
       select sk.sk, vs.v,
         coalesce(g.d, to_char(current_date, 'YYYY-MM-DD')) d,
         coalesce(g.a, 0) a,
-        case when coalesce(g.ok, 0) = coalesce(g.lines, 0) and coalesce(g.err, 0) = 0 and g.lines is not null
-               then 'ACK Success'
-             when coalesce(g.ok, 0) > 0 then 'Partial ACK'
-             when coalesce(g.err, 0) > 0 then 'ACK Error'
-             else 'Waiting ACK' end as st
+        ${FUNNEL_STATUS} as st
       from done_sk sk
       left join st_agg g on g.sk = sk.sk
       left join vendor_sk vs on vs.sk = sk.sk
       union all
       select w.sk, w.vc, coalesce(wv.d, to_char(current_date, 'YYYY-MM-DD')), coalesce(wv.a, 0),
-        case when hs.sk is not null then 'Partial ACK' else 'Not Sent' end
+        case when hs.sk is not null then 'Partial Success' else 'Generating' end
       from waiting_sk w
       left join has_success hs on hs.sk = w.sk
       left join wait_val wv on wv.sk = w.sk
@@ -987,12 +996,12 @@ const Q = {
         select p.system_key sk, p.vendor_code, p.update_time, p.create_time, p.quanty_mapping,
           ${PAGE1_SVC('p')} svc, tp.np,
           row_number() over (partition by p.system_key, p.po, p.material_line_item order by p.id desc) rn
-        from mapping_systemkey_po p
-        left join lateral (select t.net_price::numeric np from transaction_po t where t.po_number = p.po and t.line_subline = p.material_line_item
-                and upper(trim(coalesce(t.currency,''))) = 'IDR' and t.net_price ~ ${NUM_RE}
-              order by t.created_at desc, t.id desc limit 1) tp on true
-        where p.status_id in (1,2) and ${IN_PO('p.po')} and p.system_key is not null and p.system_key <> ''
-          and not exists (select 1 from txsk where txsk.system_key = p.system_key)
+      from mapping_systemkey_po p
+      left join lateral (select t.net_price::numeric np from transaction_po t where t.po_number = p.po and t.line_subline = p.material_line_item
+              and upper(trim(coalesce(t.currency,''))) = 'IDR' and t.net_price ~ ${NUM_RE}
+            order by t.created_at desc, t.id desc limit 1) tp on true
+      where p.status_id in (1,2) and ${IN_PO('p.po')} and p.system_key is not null and p.system_key <> ''
+        and not exists (select 1 from txsk where txsk.system_key = p.system_key)
       ) r
       group by sk) x
     left join sitelist_mt sm on sm.system_key = x.sk
@@ -1089,11 +1098,8 @@ const Q = {
       group by l.sk)
     select v, s, d, p, count(*) n, sum(a)::bigint a from (
       select ${VENDOR_BY_SYSTEM_KEY('f.sk')} v, f.d d, sm.project_type::text p, f.a a,
-        case when g.sk is null then 'Not Sent'
-             when g.ok = g.lines and g.err = 0 then 'ACK Success'
-             when g.ok > 0 then 'Partial ACK'
-             when g.err > 0 then 'ACK Error'
-             when g.sent > 0 then 'Waiting ACK' else 'Not Sent' end s
+        case when g.sk is not null then ${FUNNEL_STATUS}
+             else 'Generating' end s
       from fa f left join g on g.sk = f.sk left join sitelist_mt sm on sm.system_key = f.sk) x group by 1,2,3,4`,
 
   // Page 2 GR Material: MATC/BABT Fully Approved AND every material line GREEN Fully Approved.
@@ -1146,14 +1152,10 @@ const Q = {
     select v, s, d, p, count(*) n, sum(a)::bigint a from (
       select ${VENDOR_BY_SYSTEM_KEY('f.sk')} v, f.d d, sm.project_type::text p, f.a a,
         case
-          when g.sk is not null then
-            case when g.ok = g.lines and g.err = 0 then 'ACK Success'
-                 when g.ok > 0 then 'Partial ACK'
-                 when g.err > 0 then 'ACK Error'
-                 when g.sent > 0 then 'Waiting ACK' else 'Not Sent' end
+          when g.sk is not null then ${FUNNEL_STATUS}
           when coalesce(gr.mat_lines, 0) = 0 then 'Blocked: No material line'
           when not coalesce(gr.green_ok, false) then 'Blocked: GREEN not Fully Approved'
-          else 'Not Sent'
+          else 'Generating'
         end s
       from fa f
       left join green gr on gr.sk = f.sk
@@ -1254,7 +1256,7 @@ const Q = {
       select coalesce(a.v, ${VENDOR_BY_SYSTEM_KEY('a.sk')}) v, a.d d, sm.project_type::text p, coalesce(val.a, 0) a,
         case
           when g.sk is not null then ${FUNNEL_STATUS}
-          when coalesce(gate.eligible, false) or gs.sk is not null then 'Not Sent'
+          when coalesce(gate.eligible, false) or gs.sk is not null then 'Generating'
           when not coalesce(gate.has_mat, false) then 'Blocked: No material line'
           when not coalesce(gate.mps_ready, false) then 'Blocked: MPS not ready for GI'
           when coalesce(gate.wait_xfer, false) then 'Blocked: Waiting Site Transfer'
@@ -1317,12 +1319,12 @@ const Q = {
       select d.id, m.quanty_mapping, m.po, m.material_line_item
       from det d join mapping_systemkey_po m on m.id = d.mapping_id
         where d.mapping_id is not null and ${PAGE1_SVC('m')}
-        union all
-        select * from (
-          select distinct on (d.id) d.id, m.quanty_mapping, m.po, m.material_line_item
-          from det d
-          join mapping_systemkey_po m on m.po = d.po_number and m.material_line_item = d.line_item
-            and m.system_key = d.sk and m.network_header is not distinct from d.network_header
+      union all
+      select * from (
+        select distinct on (d.id) d.id, m.quanty_mapping, m.po, m.material_line_item
+        from det d
+        join mapping_systemkey_po m on m.po = d.po_number and m.material_line_item = d.line_item
+          and m.system_key = d.sk and m.network_header is not distinct from d.network_header
           where d.mapping_id is null and ${PAGE1_SVC('m')}
         order by d.id, m.id desc) f),
     tp as materialized (
@@ -1375,10 +1377,7 @@ const Q = {
       select distinct i.id, bd.ba, i.an from gr_i i join ba_done bd on i.an = bd.ba where i.sk is null
       union
       select distinct i.id, bd.ba, i.an from gr_i i join ba_done bd on i.br = bd.ba where i.sk is null),
-    gr_ack as materialized (
-      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
-      from oracle_fusion_intinv_005_ack a where a.interface_id_ref in (select id from gr_match)
-      order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc),
+    ${grServiceAckCteSql('select id from gr_match', 'gr_ack')},
     gr_agg as materialized (
       select bs.sk, count(distinct g.id) lines,
         count(distinct g.id) filter (where k.ack_status = 'ERROR') err,
@@ -1552,10 +1551,7 @@ const Q = {
       select id, sk from fa_patp
       union
       select id, sk from fa_cac),
-    gr_ack as materialized (
-      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
-      from oracle_fusion_intinv_005_ack a where a.interface_id_ref in (select id from gr_all)
-      order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc),
+    ${grServiceAckCteSql('select id from gr_all', 'gr_ack')},
     fa_ack as materialized (
       select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
       from oracle_fusion_intppm_002_ack a where a.interface_id_ref in (select id from fa_all)
@@ -1675,14 +1671,38 @@ const Q = {
       left join ns_mps_fa mf on mf.sk = ns.sk)
     select 'fusionGr' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
       select u.v, u.d, u.p, coalesce(mv.a_svc, 0) a,
-        coalesce(r.block, ${FUNNEL_STATUS}) s
+        case
+          when r.block is not null then r.block
+          when g.sk is not null then ${FUNNEL_STATUS}
+          when exists (
+            select 1 from oracle_fusion_intinv_005_interface gi
+            where ${GATE_FAIL_SQL('gi', { serviceHold: true })}
+              and coalesce(gi.file_type, '') ilike 'service%'
+              and (
+                nullif(trim(gi.system_key), '') = u.sk
+                or gi.acceptance_number in (select an from patp_an where sk = u.sk)
+                or gi.ba_reference in (select an from patp_an where sk = u.sk)
+              )
+          ) then 'Generate Failure'
+          else ${FUNNEL_STATUS}
+        end s
       from u
       left join mps_val mv on mv.sk = u.sk
       left join g_gr g on g.sk = u.sk
       left join gr_ready r on r.sk = u.sk) x group by 2,3,4,5
     union all select 'fusionFa' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
       select u.v, u.d, u.p, coalesce(mv.a_all, 0) a,
-        coalesce(r.block, ${FUNNEL_STATUS}) s
+        case
+          when r.block is not null then r.block
+          when g.sk is not null then ${FUNNEL_STATUS}
+          when exists (
+            select 1 from oracle_fusion_intppm_002_interface gi
+            join patp_an ba on ba.sk = u.sk
+            where ${GATE_FAIL_SQL('gi')}
+              and (gi.receipt_number = ba.an or gi.receipt_number like ba.an || '\\_%')
+          ) then 'Generate Failure'
+          else ${FUNNEL_STATUS}
+        end s
       from u
       left join mps_val mv on mv.sk = u.sk
       left join g_fa g on g.sk = u.sk
@@ -2007,11 +2027,11 @@ function toneOf(label) {
   // Anomaly rows first — labels may contain "ACK Success" as negated text.
   if (/^anomaly:/.test(l) && /ack error|without mps export/.test(l)) return 'bad'
   if (/^anomaly:/.test(l)) return 'wait'
-  if (/reject|cancel|dropped|ack error/.test(l)) return 'bad'
-  if (/fully approved|fully implemented|fully gr|fully gi|ready to mos|tagging mos|^approved|ack success|has bf on master tracker/.test(l)) return 'ok'
+  if (/reject|cancel|dropped|ack error|^error$|generate failure/.test(l)) return 'bad'
+  if (/fully approved|fully implemented|fully gr|fully gi|ready to mos|tagging mos|^approved|ack success|gr selesai di sap|has bf on master tracker/.test(l)) return 'ok'
   if (/^backfill\b/.test(l)) return 'neutral'
   // Partial ACK before generic "ack success" ok-match is avoided by checking partial first via "partial|waiting|..."
-  if (/^blocked:|partial sent|partial ack|waiting|progress|draft|reserved|ready|await|pending|no workflow|not sent|not approved|\bneed\b/.test(l)) return 'wait'
+  if (/^blocked:|partial sent|partial ack|partial success|waiting|progress|draft|reserved|ready|await|pending|no workflow|not sent|generating|not approved|\bneed\b/.test(l)) return 'wait'
   return 'neutral'
 }
 
@@ -2028,7 +2048,7 @@ function toRows(rows, { normalize = true } = {}) {
     cur.n += n(r.n)
     cur.x += n(r.x)
     if (r.a !== undefined) { cur.a += n(r.a); cur.hasA = true }
-    if (r.s === 'Partial ACK' && (r.ao !== undefined || r.au !== undefined)) {
+    if ((r.s === 'Partial ACK' || r.s === 'Partial Success') && (r.ao !== undefined || r.au !== undefined)) {
       cur.ao += n(r.ao)
       cur.au += n(r.au)
       cur.hasSplit = true
@@ -2161,10 +2181,10 @@ async function main() {
         continue
       }
       if (SKIP_PATP_ON_DBX && (name === 'patpAll' || name === 'patpFunnel')) {
-        raw[name] = []
-        timings[name] = 0
-        failed.push(name)
-        if (VERBOSE) console.error(`[sanitation] ${name}: skip (DBX)`)
+          raw[name] = []
+          timings[name] = 0
+          failed.push(name)
+          if (VERBOSE) console.error(`[sanitation] ${name}: skip (DBX)`)
         continue
       }
       const timeoutMs = HEAVY.has(name) ? HEAVY_TIMEOUT_MS : QUERY_TIMEOUT_MS
@@ -2326,10 +2346,10 @@ async function main() {
     assertReadOnly(ptSql)
     const [vendorsRes, ptRes] = await Promise.all([
       (async () => {
-        try {
+    try {
           return vendorSql ? await runner.rows(vendorSql) : []
-        } catch (e) {
-          console.error(`[sanitation] vendors: GAGAL — ${e.message}`)
+    } catch (e) {
+      console.error(`[sanitation] vendors: GAGAL — ${e.message}`)
           return []
         }
       })(),

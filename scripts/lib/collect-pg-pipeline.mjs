@@ -34,6 +34,7 @@ import { prepareMasterTrackerJson } from './mt-json-cache.mjs'
 import { collectCacAll } from './collect-cac-all.mjs'
 import { importCacTables, runCacInParallel } from './cac-parallel.mjs'
 import { normalizeErrorSql } from './error-normalize.mjs'
+import { GATE_FAIL_SQL, grServiceAckTableSql, sapOkTableSql } from './fusion-pmis.mjs'
 
 export async function collectPgSharedPipeline(client, opts) {
   const {
@@ -468,15 +469,22 @@ export async function collectPgSharedPipeline(client, opts) {
           count(*) filter (where k.ack_status = 'SUCCESS') ok,
           count(*) filter (where k.ack_status = 'ERROR') err
         from lines l left join ack k on k.interface_id_ref = l.id
-        group by l.sk)
+        group by l.sk),
+      fail as materialized (
+        select distinct fb.sk
+        from oracle_fusion_intinv_005_interface i
+        join fa_ba fb on fb.ba = i.ba_number
+        where ${GATE_FAIL_SQL('i')}
+          and coalesce(i.file_type,'') not ilike 'service%')
       select v, s, d, p, count(*) n, sum(a)::bigint a from (
         select ${vendorBySk('f.sk')} v, f.d d, sm.project_type::text p, f.a a,
-          case when g.sk is null then 'Not Sent'
-               when g.ok = g.lines and g.err = 0 then 'ACK Success'
-               when g.ok > 0 then 'Partial ACK'
-               when g.err > 0 then 'ACK Error'
-               when g.sent > 0 then 'Waiting ACK' else 'Not Sent' end s
-        from fa f left join g on g.sk = f.sk left join sitelist_mt sm on sm.system_key = f.sk) x group by 1,2,3,4
+          case when g.sk is not null then ${funnelStatus}
+               when gf.sk is not null then 'Generate Failure'
+               else 'Generating' end s
+        from fa f
+        left join g on g.sk = f.sk
+        left join fail gf on gf.sk = f.sk
+        left join sitelist_mt sm on sm.system_key = f.sk) x group by 1,2,3,4
     `)
     return rows
   })
@@ -681,6 +689,46 @@ export async function collectPgSharedPipeline(client, opts) {
       create index on t_patp_fa (id);
       create index on t_patp_fa (sk);
     `)
+    await client.query(grServiceAckTableSql('t_patp_gr_i', 't_patp_gr_ack'))
+    await client.query(sapOkTableSql('t_scope_po', 't_patp_sap_ok'))
+    await client.query(`
+      create temp table t_patp_gi_fail as
+      select distinct coalesce(nullif(trim(i.system_key), ''), nullif(trim(i.mps_id), '')) sk
+      from oracle_fusion_intinv_006_interface i
+      where ${GATE_FAIL_SQL('i')}
+        and coalesce(nullif(trim(i.system_key), ''), nullif(trim(i.mps_id), '')) in (select sk from t_patp_b);
+      create index on t_patp_gi_fail (sk);
+
+      create temp table t_patp_gr_fail as
+      select distinct ba.sk
+      from t_patp_b_an ba
+      join oracle_fusion_intinv_005_interface i
+        on i.acceptance_number = ba.an or i.ba_reference = ba.an
+      where ${GATE_FAIL_SQL('i', { serviceHold: true })}
+        and coalesce(i.file_type, '') ilike 'service%';
+      create index on t_patp_gr_fail (sk);
+
+      create temp table t_patp_fa_fail as
+      select distinct ba.sk
+      from t_patp_b_an ba
+      join oracle_fusion_intppm_002_interface i
+        on i.receipt_number = ba.an or i.receipt_number like ba.an || '\\_%'
+      where ${GATE_FAIL_SQL('i')};
+      create index on t_patp_fa_fail (sk);
+
+      create temp table t_patp_sap_done as
+      select l.sk
+      from (
+        select distinct b.sk, p.po, p.material_line_item::text li
+        from t_patp_b b
+        join mapping_systemkey_po p on p.system_key = b.sk
+        where ${isSvc('p')}
+      ) l
+      left join t_patp_sap_ok s on s.po = l.po and s.li = l.li
+      group by l.sk
+      having bool_and(s.po is not null);
+      create index on t_patp_sap_done (sk);
+    `)
     const { rows } = await client.query(`
       with mps_funnel_val as materialized (
         select sk.system_key sk,
@@ -716,9 +764,7 @@ export async function collectPgSharedPipeline(client, opts) {
           count(*) filter (where k.ack_status = 'SUCCESS') ok
         from gi_i i left join gi_ack k on k.interface_id_ref = i.id group by i.sk),
       gr_ack as materialized (
-        select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
-        from oracle_fusion_intinv_005_ack a where a.interface_id_ref in (select id from t_patp_gr_i)
-        order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc),
+        select interface_id_ref, ack_status from t_patp_gr_ack),
       gr_agg as materialized (
         select i.sk, count(*) lines,
           count(*) filter (where k.ack_status = 'ERROR') err,
@@ -734,14 +780,34 @@ export async function collectPgSharedPipeline(client, opts) {
           count(*) filter (where k.ack_status = 'SUCCESS') ok
         from t_patp_fa f left join fa_ack k on k.interface_id_ref = f.id group by f.sk)
       select 'patpGi' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
-        select b.v, b.d, b.p, coalesce(mv.a_mat, 0) a, ${funnelStatus} s
-        from t_patp_b b left join mps_funnel_val mv on mv.sk = b.sk left join gi_agg g on g.sk = b.sk) x group by 2,3,4,5
+        select b.v, b.d, b.p, coalesce(mv.a_mat, 0) a,
+          case when g.sk is not null then ${funnelStatus}
+               when gf.sk is not null then 'Generate Failure'
+               else ${funnelStatus} end s
+        from t_patp_b b
+        left join mps_funnel_val mv on mv.sk = b.sk
+        left join gi_agg g on g.sk = b.sk
+        left join t_patp_gi_fail gf on gf.sk = b.sk) x group by 2,3,4,5
       union all select 'patpGr' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
-        select b.v, b.d, b.p, coalesce(mv.a_svc, 0) a, ${funnelStatus} s
-        from t_patp_b b left join mps_funnel_val mv on mv.sk = b.sk left join gr_agg g on g.sk = b.sk) x group by 2,3,4,5
+        select b.v, b.d, b.p, coalesce(mv.a_svc, 0) a,
+          case when sd.sk is not null then 'GR selesai di SAP'
+               when g.sk is not null then ${funnelStatus}
+               when gf.sk is not null then 'Generate Failure'
+               else ${funnelStatus} end s
+        from t_patp_b b
+        left join mps_funnel_val mv on mv.sk = b.sk
+        left join gr_agg g on g.sk = b.sk
+        left join t_patp_gr_fail gf on gf.sk = b.sk
+        left join t_patp_sap_done sd on sd.sk = b.sk) x group by 2,3,4,5
       union all select 'patpFa' k, v, s, d, p, count(*) n, sum(a)::bigint a from (
-        select b.v, b.d, b.p, coalesce(mv.a_all, 0) a, ${funnelStatus} s
-        from t_patp_b b left join mps_funnel_val mv on mv.sk = b.sk left join fl g on g.sk = b.sk) x group by 2,3,4,5
+        select b.v, b.d, b.p, coalesce(mv.a_all, 0) a,
+          case when g.sk is not null then ${funnelStatus}
+               when gf.sk is not null then 'Generate Failure'
+               else ${funnelStatus} end s
+        from t_patp_b b
+        left join mps_funnel_val mv on mv.sk = b.sk
+        left join fl g on g.sk = b.sk
+        left join t_patp_fa_fail gf on gf.sk = b.sk) x group by 2,3,4,5
     `)
     return rows
   })
@@ -813,59 +879,94 @@ export async function collectPgSharedPipeline(client, opts) {
       grAll: 't_fusion_gr_all',
       faAll: 't_fusion_fa_all',
     })
+    await client.query(`
+      create temp table fx_svc_line as
+      select distinct u.sk, p.po, p.material_line_item::text li
+      from t_fusion_u u
+      join t_sk sk on sk.system_key = u.sk
+      join mapping_systemkey_po p on p.system_key = sk.system_key and p.transaction_id = sk.transaction_id
+      where ${isSvc('p')};
+      create index on fx_svc_line (sk);
+
+      create temp table fx_sap_done as
+      select l.sk
+      from fx_svc_line l
+      left join fl_sap_ok s on s.po = l.po and s.li = l.li
+      group by l.sk
+      having bool_and(s.po is not null);
+      create index on fx_sap_done (sk);
+
+      create temp table fx_gr_fail as
+      select distinct sk from (
+        select nullif(trim(i.system_key), '') sk
+        from oracle_fusion_intinv_005_interface i
+        where ${GATE_FAIL_SQL('i', { serviceHold: true })}
+          and coalesce(i.file_type, '') ilike 'service%'
+          and nullif(trim(i.system_key), '') in (select sk from t_fusion_u)
+        union
+        select ba.sk
+        from t_patp_b_an ba
+        join oracle_fusion_intinv_005_interface i
+          on i.acceptance_number = ba.an or i.ba_reference = ba.an
+        where ${GATE_FAIL_SQL('i', { serviceHold: true })}
+          and coalesce(i.file_type, '') ilike 'service%'
+        union
+        select bs.sk
+        from t_cac_ba_sk bs
+        join oracle_fusion_intinv_005_interface i
+          on i.acceptance_number = bs.ba or i.ba_reference = bs.ba or i.ba_number = bs.ba
+        where ${GATE_FAIL_SQL('i', { serviceHold: true })}
+          and coalesce(i.file_type, '') ilike 'service%'
+      ) x
+      where sk is not null;
+      create index on fx_gr_fail (sk);
+
+      create temp table fx_fa_fail as
+      select distinct sk from (
+        select ba.sk
+        from t_patp_b_an ba
+        join oracle_fusion_intppm_002_interface i
+          on i.receipt_number = ba.an or i.receipt_number like ba.an || '\\_%'
+        where ${GATE_FAIL_SQL('i')}
+        union
+        select bs.sk
+        from t_cac_ba_sk bs
+        join oracle_fusion_intppm_002_interface i
+          on i.receipt_number = bs.ba or i.receipt_number like bs.ba || '\\_%'
+        where ${GATE_FAIL_SQL('i')}
+      ) x;
+      create index on fx_fa_fail (sk);
+
+      create temp table fx_g_gr as
+      select f.sk, count(distinct f.id) lines,
+        count(distinct f.id) filter (where k.ack_status = 'ERROR') err,
+        count(distinct f.id) filter (where k.ack_status = 'SUCCESS') ok
+      from fl_gr_owned f
+      left join fl_gr_sap sap on sap.id = f.id
+      left join fl_gr_ack k on k.interface_id_ref = f.id
+      where sap.id is null
+      group by f.sk;
+      create index on fx_g_gr (sk);
+
+      create temp table fx_fa_ack as
+      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status, a.error_message
+      from oracle_fusion_intppm_002_ack a
+      where a.interface_id_ref in (select id from fl_fa_owned)
+      order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc;
+      create index on fx_fa_ack (interface_id_ref);
+
+      create temp table fx_g_fa as
+      select f.sk, count(distinct f.id) lines,
+        count(distinct f.id) filter (where k.ack_status = 'ERROR') err,
+        count(distinct f.id) filter (where k.ack_status = 'SUCCESS') ok
+      from fl_fa_owned f
+      left join fx_fa_ack k on k.interface_id_ref = f.id
+      group by f.sk;
+      create index on fx_g_fa (sk);
+    `)
     const { rows } = await client.query(`
       with u as materialized (
-        select x.sk, max(x.v) v, max(x.d) d, max(sm.project_type)::text p from (
-          select sk, v, d from t_patp_b
-          union all
-          select sk, v, d from t_cac_b) x
-        left join sitelist_mt sm on sm.system_key = x.sk
-        group by x.sk),
-      mps_val as materialized (
-        select sk.system_key sk,
-          coalesce(sum(case when ${isSvc('p')} and p.quanty_mapping ~ ${numRe} then p.quanty_mapping::numeric * tp.np end), 0) a_svc,
-          coalesce(sum(case when p.quanty_mapping ~ ${numRe} then p.quanty_mapping::numeric * tp.np end), 0) a_all
-        from t_sk sk
-        join u on u.sk = sk.system_key
-        join mapping_systemkey_po p on p.system_key = sk.system_key and p.transaction_id = sk.transaction_id
-        left join t_tp_idr tp on tp.po = p.po and tp.li = p.material_line_item
-        group by sk.system_key
-        union all
-        select p.system_key sk,
-          coalesce(sum(case when ${isSvc('p')} and p.quanty_mapping ~ ${numRe} then p.quanty_mapping::numeric * tp.np end), 0),
-          coalesce(sum(case when p.quanty_mapping ~ ${numRe} then p.quanty_mapping::numeric * tp.np end), 0)
-        from mapping_systemkey_po p
-        join u on u.sk = p.system_key
-        left join t_tp_idr tp on tp.po = p.po and tp.li = p.material_line_item
-        where p.status_id in (1,2) and p.po in (select po from t_scope_po)
-          and not exists (select 1 from t_sk sk where sk.system_key = p.system_key)
-        group by p.system_key),
-      gr_all as materialized (
-        select id, sk from fl_gr_owned),
-      fa_all as materialized (
-        select id, sk from fl_fa_owned),
-      gr_ack as materialized (
-        select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status, a.error_message
-        from oracle_fusion_intinv_005_ack a where a.interface_id_ref in (select id from gr_all)
-        order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc),
-      fa_ack as materialized (
-        select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status, a.error_message
-        from oracle_fusion_intppm_002_ack a where a.interface_id_ref in (select id from fa_all)
-        order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc),
-      g_gr as materialized (
-        select f.sk, count(distinct f.id) lines,
-          count(distinct f.id) filter (where k.ack_status = 'ERROR') err,
-          count(distinct f.id) filter (where k.ack_status = 'SUCCESS') ok
-        from gr_all f
-        left join gr_ack k on k.interface_id_ref = f.id
-        group by f.sk),
-      g_fa as materialized (
-        select f.sk, count(distinct f.id) lines,
-          count(distinct f.id) filter (where k.ack_status = 'ERROR') err,
-          count(distinct f.id) filter (where k.ack_status = 'SUCCESS') ok
-        from fa_all f
-        left join fa_ack k on k.interface_id_ref = f.id
-        group by f.sk),
+        select sk, v, d, p from t_fusion_u),
       u_line as materialized (
         select u.sk,
           bool_or(${isSvc('p')}) has_svc,
@@ -892,28 +993,30 @@ export async function collectPgSharedPipeline(client, opts) {
           end block
         from u
         left join u_line l on l.sk = u.sk
-        left join g_gr g on g.sk = u.sk
+        left join fx_g_gr g on g.sk = u.sk
         left join t_cac_b c on c.sk = u.sk),
       fa_ready as materialized (
         select u.sk,
           case
             when g.sk is not null then null
             when coalesce(l.has_mat, false) and gi.sk is null then 'Blocked: Awaiting GI'
-            when coalesce(l.has_svc, false) and (gr.sk is null or gr.ok < gr.lines or gr.err > 0) then 'Blocked: Awaiting GR Service'
+            when coalesce(l.has_svc, false) and sd.sk is null and (gr.sk is null or gr.ok < gr.lines or gr.err > 0) then 'Blocked: Awaiting GR Service'
             when not coalesce(l.has_mat, false) and not coalesce(l.has_svc, false) then 'Blocked: No asset line'
             else null
           end block
         from u
         left join u_line l on l.sk = u.sk
-        left join g_fa g on g.sk = u.sk
+        left join fx_g_fa g on g.sk = u.sk
         left join gi_ok gi on gi.sk = u.sk
-        left join g_gr gr on gr.sk = u.sk),
+        left join fx_g_gr gr on gr.sk = u.sk
+        left join fx_sap_done sd on sd.sk = u.sk),
       ns as materialized (
         select u.sk, u.v, u.d, u.p, coalesce(lv.svc_src_a, 0) a
         from u
         left join fl_val lv on lv.sk = u.sk
         join gr_ready r on r.sk = u.sk and r.block is null
-        where not exists (select 1 from g_gr g where g.sk = u.sk)),
+        where not exists (select 1 from fx_g_gr g where g.sk = u.sk)
+          and not exists (select 1 from fx_sap_done sd where sd.sk = u.sk)),
       ns_line as materialized (
         select ns.sk,
           bool_or(${isSvc('p')}) has_svc,
@@ -970,34 +1073,53 @@ export async function collectPgSharedPipeline(client, opts) {
         select u.v, u.d, u.p,
           case
             when st.s = 'ACK Success' then coalesce(lv.svc_ok_a, 0)
-            when st.s in ('Partial ACK', 'ACK Error', 'Waiting ACK') then coalesce(lv.svc_sent_a, 0)
+            when st.s = 'GR selesai di SAP' then coalesce(nullif(lv.svc_sent_a, 0), lv.svc_src_a, 0)
+            when st.s in ('Partial Success', 'Error', 'Waiting ACK') then coalesce(lv.svc_sent_a, 0)
             else coalesce(lv.svc_src_a, 0)
           end a,
-          case when st.s = 'Partial ACK' then coalesce(lv.svc_ok_a, 0) end ao,
-          case when st.s = 'Partial ACK' then coalesce(lv.svc_other_a, 0) end au,
+          case when st.s = 'Partial Success' then coalesce(lv.svc_ok_a, 0) end ao,
+          case when st.s = 'Partial Success' then coalesce(lv.svc_other_a, 0) end au,
           st.s
         from u
         left join fl_val lv on lv.sk = u.sk
         left join gr_ready r on r.sk = u.sk
-        left join g_gr g on g.sk = u.sk
-        cross join lateral (select coalesce(r.block, ${funnelStatus}) s) st) x group by 2,3,4,5
+        left join fx_g_gr g on g.sk = u.sk
+        left join fx_sap_done sd on sd.sk = u.sk
+        left join fx_gr_fail gf on gf.sk = u.sk
+        cross join lateral (
+          select case
+            when sd.sk is not null then 'GR selesai di SAP'
+            when r.block is not null then r.block
+            when g.sk is not null then ${funnelStatus}
+            when gf.sk is not null then 'Generate Failure'
+            else ${funnelStatus}
+          end s
+        ) st) x group by 2,3,4,5
       union all select 'fusionFa' k, v, s, d, p, null::text ss, count(*) n, coalesce(sum(a), 0)::bigint a,
         coalesce(sum(ao), 0)::bigint ao, coalesce(sum(au), 0)::bigint au
       from (
         select u.v, u.d, u.p,
           case
             when st.s = 'ACK Success' then coalesce(lv.fa_ok_a, 0)
-            when st.s in ('Partial ACK', 'ACK Error', 'Waiting ACK') then coalesce(lv.fa_sent_a, 0)
+            when st.s in ('Partial Success', 'Error', 'Waiting ACK') then coalesce(lv.fa_sent_a, 0)
             else coalesce(lv.fa_src_a, 0)
           end a,
-          case when st.s = 'Partial ACK' then coalesce(lv.fa_ok_a, 0) end ao,
-          case when st.s = 'Partial ACK' then coalesce(lv.fa_other_a, 0) end au,
+          case when st.s = 'Partial Success' then coalesce(lv.fa_ok_a, 0) end ao,
+          case when st.s = 'Partial Success' then coalesce(lv.fa_other_a, 0) end au,
           st.s
         from u
         left join fl_val lv on lv.sk = u.sk
         left join fa_ready r on r.sk = u.sk
-        left join g_fa g on g.sk = u.sk
-        cross join lateral (select coalesce(r.block, ${funnelStatus}) s) st) y group by 2,3,4,5
+        left join fx_g_fa g on g.sk = u.sk
+        left join fx_fa_fail gf on gf.sk = u.sk
+        cross join lateral (
+          select case
+            when r.block is not null then r.block
+            when g.sk is not null then ${funnelStatus}
+            when gf.sk is not null then 'Generate Failure'
+            else ${funnelStatus}
+          end s
+        ) st) y group by 2,3,4,5
       union all select 'fusionGrNotSent' k, v, s, d, p, null::text ss, count(*) n, coalesce(sum(a), 0)::bigint a,
         0::bigint ao, 0::bigint au
       from (
@@ -1008,10 +1130,10 @@ export async function collectPgSharedPipeline(client, opts) {
         select distinct u.sk, u.v, (${funnelStatus}) ss, u.d, u.p,
           ${normalizeErrorSql('ak.error_message')} s
         from u
-        join g_gr g on g.sk = u.sk
-        join gr_all ga on ga.sk = u.sk
-        join gr_ack ak on ak.interface_id_ref = ga.id
-        where (${funnelStatus}) in ('ACK Error', 'Partial ACK')
+        join fx_g_gr g on g.sk = u.sk
+        join fl_gr_owned ga on ga.sk = u.sk
+        join fl_gr_ack ak on ak.interface_id_ref = ga.id
+        where (${funnelStatus}) in ('Error', 'Partial Success')
           and ak.ack_status = 'ERROR') ge group by 2,3,4,5,6
       union all select 'fusionFaErrors' k, v, s, d, p, ss, count(*) n, 0::bigint a,
         0::bigint ao, 0::bigint au
@@ -1019,10 +1141,10 @@ export async function collectPgSharedPipeline(client, opts) {
         select distinct u.sk, u.v, (${funnelStatus}) ss, u.d, u.p,
           ${normalizeErrorSql('ak.error_message')} s
         from u
-        join g_fa g on g.sk = u.sk
-        join fa_all fa on fa.sk = u.sk
-        join fa_ack ak on ak.interface_id_ref = fa.id
-        where (${funnelStatus}) in ('ACK Error', 'Partial ACK')
+        join fx_g_fa g on g.sk = u.sk
+        join fl_fa_owned fa on fa.sk = u.sk
+        join fx_fa_ack ak on ak.interface_id_ref = fa.id
+        where (${funnelStatus}) in ('Error', 'Partial Success')
           and ak.ack_status = 'ERROR') fe group by 2,3,4,5,6
     `)
     raw.fusionAllErrors = rows.filter((r) => r.k === 'fusionGrErrors' || r.k === 'fusionFaErrors')
