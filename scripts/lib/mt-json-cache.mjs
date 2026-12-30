@@ -59,6 +59,8 @@ export async function prepareMasterTrackerJson(client, { keysSql, tableName, log
     );
   `)
 
+  const keysDone = Date.now()
+
   // Repeated text values are sent once as a dictionary so the upload is smaller.
   const scopeDict = new Map()
   const mosDict = new Map()
@@ -88,27 +90,46 @@ export async function prepareMasterTrackerJson(client, { keysSql, tableName, log
       left join unnest($6::text[]) with ordinality md(val, id) on md.id = u.mos_id
     `, [keys, versions, scopeIds, mosIds, scopeValues, mosValues])
   }
-  await client.query(`create index on ${tableName}_cache (system_key)`)
+  await client.query(`
+    create index on ${tableName}_cache (system_key);
+    analyze ${tableName}_cache;
+    analyze ${tableName}_keys;
+  `)
   const uploaded = Date.now()
 
-  const changed = await client.query(`
+  // Single scan of sitelist_mt (xmin only, NEVER touches TOASTed content_column).
+  await client.query(`
+    drop table if exists ${tableName}_chk;
+    create temp table ${tableName}_chk as
     select sm.system_key, sm.xmin::text xv,
-      nullif(btrim(sm.content_column -> 0 ->> 'scope_category'), '') scope_category,
-      sm.content_column -> 0 ->> 'mos_af' mos_af
+      c.scope_category, c.mos_af,
+      (c.system_key is null or c.xv is distinct from sm.xmin::text) as is_dirty
     from sitelist_mt sm
     join ${tableName}_keys k on k.system_key = sm.system_key
-    left join ${tableName}_cache c on c.system_key = sm.system_key
-    where c.system_key is null or c.xv is distinct from sm.xmin::text
+    left join ${tableName}_cache c on c.system_key = sm.system_key;
+    create index on ${tableName}_chk (system_key) where is_dirty;
   `)
+  const dirtyDone = Date.now()
 
+  const changed = await client.query(`
+    select sm.system_key, chk.xv,
+      nullif(btrim(sm.content_column -> 0 ->> 'scope_category'), '') scope_category,
+      sm.content_column -> 0 ->> 'mos_af' mos_af
+    from ${tableName}_chk chk
+    join sitelist_mt sm on sm.system_key = chk.system_key
+    where chk.is_dirty
+  `)
+  const fetchDone = Date.now()
+
+  // Materialize clean rows strictly from temp table (zero second scan of sitelist_mt).
   await client.query(`
     drop table if exists ${tableName};
     create temp table ${tableName} as
-    select sm.system_key, c.scope_category, c.mos_af
-    from sitelist_mt sm
-    join ${tableName}_keys k on k.system_key = sm.system_key
-    join ${tableName}_cache c on c.system_key = sm.system_key and c.xv = sm.xmin::text;
+    select system_key, scope_category, mos_af
+    from ${tableName}_chk
+    where not is_dirty;
   `)
+  const matDone = Date.now()
 
   if (changed.rows.length) {
     await client.query(`
@@ -124,9 +145,15 @@ export async function prepareMasterTrackerJson(client, { keysSql, tableName, log
     }
     writeCache(cache)
   }
+  const writeDone = Date.now()
   await client.query(`
     create index on ${tableName} (system_key);
     analyze ${tableName};
   `)
-  log(`master tracker JSON cache: ${keys.length} cached, ${changed.rows.length} refreshed, upload ${uploaded - t0} ms, total ${Date.now() - t0} ms`)
+  log(
+    `master tracker JSON cache: ${keys.length} cached, ${changed.rows.length} refreshed, ` +
+    `keys ${keysDone - t0} ms, upload ${uploaded - keysDone} ms, dirty ${dirtyDone - uploaded} ms, ` +
+    `fetch ${fetchDone - dirtyDone} ms, mat ${matDone - fetchDone} ms, write ${writeDone - matDone} ms, ` +
+    `total ${Date.now() - t0} ms`,
+  )
 }

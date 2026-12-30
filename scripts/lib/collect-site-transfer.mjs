@@ -18,6 +18,8 @@
  * }} opts
  * @returns {Promise<Array<{v:string|null,s:string,d:string,n:number,a:number}>>}
  */
+import { normalizeErrorSql } from './error-normalize.mjs'
+
 export async function collectSiteTransferRows(client, opts) {
   const {
     migSkCte,
@@ -30,6 +32,7 @@ export async function collectSiteTransferRows(client, opts) {
     dt,
     inPo,
     log = () => {},
+    onErrorRows,
   } = opts
 
   const t0 = Date.now()
@@ -85,7 +88,10 @@ export async function collectSiteTransferRows(client, opts) {
       mos as materialized (
         select distinct sm.system_key sk
         from sitelist_mt sm
-        where sm.system_key in (select distinct sk from st_moving)
+        where sm.system_key in (
+            select distinct sk from st_moving
+            where cur ilike 'Bulk.%' and dest not ilike 'Bulk.%'
+          )
           and nullif(btrim(sm.content_column -> 0 ->> 'mos_af'), '') is not null
           and nullif(btrim(sm.content_column -> 0 ->> 'mos_af'), '-') is not null
       )
@@ -179,6 +185,9 @@ export async function collectSiteTransferRows(client, opts) {
       from oracle_fusion_intpur_007_interface
       where po_number in (select distinct po from st_lines)
       order by po_number, btrim(line_subline), id desc;
+      create index on st_i007 (po, li);
+      create index on st_i007 (po);
+      analyze st_i007;
 
       create temp table st_po_src as
       select po_number as po,
@@ -319,6 +328,11 @@ export async function collectSiteTransferRows(client, opts) {
       create index on st_fusion_gr_line (po, li);
       create index on st_fusion_gr_sk (sk, po, li);
       create index on st_sap (po, li);
+      analyze st_lines;
+      analyze st_po_qty;
+      analyze st_fusion_gr_line;
+      analyze st_fusion_gr_sk;
+      analyze st_sap;
 
       update st_lines l set ok = false
       from st_po_qty pq
@@ -416,89 +430,122 @@ export async function collectSiteTransferRows(client, opts) {
   })
 
   await step('filterB_resolve', async () => {
-    await client.query(`
-      create temp table st_i016_bulk as
-      select distinct on (bulk_po_number, btrim(bulk_po_line_number))
-        bulk_po_number as po, btrim(bulk_po_line_number) as li,
-        project_number as project
-      from oracle_fusion_intpur_016_interface
-      where bulk_po_number in (select distinct po from st_lines where ok)
-        and bulk_po_line_number not like '%,%'
-        and task_number ~* '^Bulk\\.'
-      order by bulk_po_number, btrim(bulk_po_line_number), id desc;
+    await step('filterB_resolve/i016', async () => {
+      await client.query(`
+        create temp table st_i016_bulk as
+        select distinct on (bulk_po_number, btrim(bulk_po_line_number))
+          bulk_po_number as po, btrim(bulk_po_line_number) as li,
+          project_number as project
+        from oracle_fusion_intpur_016_interface
+        where bulk_po_number in (select distinct po from st_lines where ok)
+          and bulk_po_line_number not like '%,%'
+          and task_number ~* '^Bulk\\.'
+        order by bulk_po_number, btrim(bulk_po_line_number), id desc;
+        create index on st_i016_bulk (po, li);
+        analyze st_i016_bulk;
+      `)
+    })
 
-      create temp table st_need_wbs as
-      select distinct dest as wbs from st_lines where ok and nullif(dest, '') is not null
-      union
-      select distinct cur from st_lines where ok and nullif(cur, '') is not null;
-      create index on st_need_wbs (wbs);
+    await step('filterB_resolve/ppm', async () => {
+      await client.query(`
+        create temp table st_need_wbs as
+        select distinct dest as wbs from st_lines where ok and nullif(dest, '') is not null
+        union
+        select distinct cur from st_lines where ok and nullif(cur, '') is not null;
+        create index on st_need_wbs (wbs);
+        analyze st_need_wbs;
 
-      -- Exact WBS uses the index. Padded values stay on the same btrim rule as before.
-      create temp table st_ppm as
-      select distinct on (wbs) wbs, project
-      from (
-        select i.wbs_element as wbs, i.project_number as project, i.id
+        -- Fast indexed exact match first.
+        create temp table st_ppm as
+        select distinct on (i.wbs_element) i.wbs_element as wbs, i.project_number as project, i.id
         from oracle_fusion_intppm_001_interface i
         join st_need_wbs n on n.wbs = i.wbs_element
-        union all
-        select btrim(i.wbs_element), i.project_number, i.id
-        from oracle_fusion_intppm_001_interface i
-        where i.wbs_element is not null
-          and i.wbs_element <> btrim(i.wbs_element)
-          and btrim(i.wbs_element) in (select wbs from st_need_wbs)
-      ) x
-      order by wbs, id desc;
+        order by i.wbs_element, i.id desc;
+        create index on st_ppm (wbs);
+        analyze st_ppm;
+      `)
+      // Only run the unindexable btrim scan if some WBS had no exact match.
+      const { rows: missingWbs } = await client.query(`
+        select count(*)::int as c
+        from st_need_wbs n
+        where not exists (select 1 from st_ppm p where p.wbs = n.wbs)
+      `)
+      if (missingWbs[0]?.c > 0) {
+        await client.query(`
+          insert into st_ppm (wbs, project, id)
+          select distinct on (btrim(i.wbs_element)) btrim(i.wbs_element), i.project_number, i.id
+          from oracle_fusion_intppm_001_interface i
+          where i.wbs_element is not null
+            and i.wbs_element <> btrim(i.wbs_element)
+            and btrim(i.wbs_element) in (
+              select n.wbs from st_need_wbs n
+              where not exists (select 1 from st_ppm p where p.wbs = n.wbs)
+            )
+          order by btrim(i.wbs_element), i.id desc;
+          analyze st_ppm;
+        `)
+      }
+    })
 
-      create temp table st_sk_org as
-      select distinct m.system_key as sk, i.inventory_organization as org,
-        ${projectOf('i.wbs_element')} as proj
-      from mapping_systemkey_po m
-      join oracle_fusion_intpur_007_interface i on i.po_number = m.po
-      where m.system_key in (select distinct sk from st_lines where ok)
-        and i.inventory_organization is not null;
-      create index on st_sk_org (sk);
+    await step('filterB_resolve/org', async () => {
+      await client.query(`
+        create temp table st_sk_org as
+        select distinct m.system_key as sk, i.inventory_organization as org,
+          ${projectOf('i.wbs_element')} as proj
+        from mapping_systemkey_po m
+        join oracle_fusion_intpur_007_interface i on i.po_number = m.po
+        where m.system_key in (select distinct sk from st_lines where ok)
+          and i.inventory_organization is not null;
+        create index on st_sk_org (sk, proj);
+        create index on st_sk_org (sk);
+        analyze st_sk_org;
 
-      create temp table st_dest_org as
-      select x.sk, x.dest,
-        coalesce(
-          (select o.org from st_sk_org o
-           where o.sk = x.sk and o.proj = ${projectOf('x.dest')}
-           limit 1),
-          (select min(o.org) from st_sk_org o
-           where o.sk = x.sk
-           having count(distinct o.org) = 1)
-        ) as dest_org
-      from (select distinct sk, dest from st_lines where ok) x;
-      create index on st_i016_bulk (po, li);
-      create index on st_ppm (wbs);
-      create index on st_dest_org (sk, dest);
+        create temp table st_dest_org as
+        select x.sk, x.dest,
+          coalesce(
+            (select o.org from st_sk_org o
+             where o.sk = x.sk and o.proj = ${projectOf('x.dest')}
+             limit 1),
+            (select min(o.org) from st_sk_org o
+             where o.sk = x.sk
+             having count(distinct o.org) = 1)
+          ) as dest_org
+        from (select distinct sk, dest from st_lines where ok) x;
+        create index on st_dest_org (sk, dest);
+        analyze st_dest_org;
+        analyze st_lines;
+      `)
+    })
 
-      update st_lines l set ok = false
-      where l.ok and (
-        nullif(l.cur,'') is null
-        or nullif(l.dest,'') is null
-        or nullif(l.txn_id,'') is null
-        or not exists (select 1 from st_i007 i where i.po = l.po and i.org is not null)
-        or nullif(l.mps_id,'') is null
-        or not exists (
-          select 1 from st_dest_org d where d.sk = l.sk and d.dest = l.dest and nullif(d.dest_org,'') is not null
-        )
-        or (
-          exists (select 1 from st_i007 i where i.po = l.po and i.li = l.li and i.wbs ~* '^Bulk\\.')
-          and not exists (select 1 from st_i016_bulk i16 where i16.po = l.po and i16.li = l.li and i16.project is not null)
-          and not exists (select 1 from st_ppm p where p.wbs = l.cur and p.project is not null)
-        )
-        or (
-          not exists (select 1 from st_i007 i where i.po = l.po and i.li = l.li and i.wbs ~* '^Bulk\\.')
-          and not exists (select 1 from st_i016_bulk b where b.po = l.po and b.li = l.li)
-          and not exists (select 1 from st_ppm p where p.wbs = l.cur and p.project is not null)
-        )
-        or (
-          not exists (select 1 from st_ppm p where p.wbs = l.dest and p.project is not null)
-          and not exists (select 1 from st_i016_bulk i16 where i16.po = l.po and i16.li = l.li and i16.project is not null)
-        )
-      );
-    `)
+    await step('filterB_resolve/upd', async () => {
+      await client.query(`
+        update st_lines l set ok = false
+        where l.ok and (
+          nullif(l.cur,'') is null
+          or nullif(l.dest,'') is null
+          or nullif(l.txn_id,'') is null
+          or not exists (select 1 from st_i007 i where i.po = l.po and i.org is not null)
+          or nullif(l.mps_id,'') is null
+          or not exists (
+            select 1 from st_dest_org d where d.sk = l.sk and d.dest = l.dest and nullif(d.dest_org,'') is not null
+          )
+          or (
+            exists (select 1 from st_i007 i where i.po = l.po and i.li = l.li and i.wbs ~* '^Bulk\\.')
+            and not exists (select 1 from st_i016_bulk i16 where i16.po = l.po and i16.li = l.li and i16.project is not null)
+            and not exists (select 1 from st_ppm p where p.wbs = l.cur and p.project is not null)
+          )
+          or (
+            not exists (select 1 from st_i007 i where i.po = l.po and i.li = l.li and i.wbs ~* '^Bulk\\.')
+            and not exists (select 1 from st_i016_bulk b where b.po = l.po and b.li = l.li)
+            and not exists (select 1 from st_ppm p where p.wbs = l.cur and p.project is not null)
+          )
+          or (
+            not exists (select 1 from st_ppm p where p.wbs = l.dest and p.project is not null)
+            and not exists (select 1 from st_i016_bulk i16 where i16.po = l.po and i16.li = l.li and i16.project is not null)
+          )
+        );
+      `)
+    })
   })
 
   await step('ready_val', async () => {
@@ -583,7 +630,7 @@ export async function collectSiteTransferRows(client, opts) {
       create index on st_line (id);
 
       create temp table st_ack as
-      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
+      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status, a.error_message
       from oracle_fusion_intinv_007_ack a where a.interface_id_ref in (select id from st_line)
       order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc;
 
@@ -629,7 +676,7 @@ export async function collectSiteTransferRows(client, opts) {
       create index on st_line_q (id);
 
       create temp table st_ack_q as
-      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
+      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status, a.error_message
       from oracle_fusion_intinv_007_ack a
       where a.interface_id_ref in (select id from st_line_q)
       order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc;
@@ -717,6 +764,38 @@ export async function collectSiteTransferRows(client, opts) {
     left join sitelist_mt sm on sm.system_key = o.sk
     group by 1,2,3,4
   `)
+  if (typeof onErrorRows === 'function') {
+    const tErr = Date.now()
+    const { rows: errRows } = await client.query(`
+      with err_keys as (
+        select o.sk, o.v, o.s as ss, o.d, sm.project_type::text as p
+        from st_out o
+        left join sitelist_mt sm on sm.system_key = o.sk
+        where o.s in ('ACK Error', 'Partial ACK')
+      ),
+      sk_err as (
+        select distinct ek.sk, ek.v, ek.ss, ek.d, ek.p,
+          ${normalizeErrorSql('ln.error_message')} as s
+        from err_keys ek
+        join (
+          select l.sk, a.error_message
+          from st_line l
+          join st_ack a on a.interface_id_ref = l.id
+          where a.ack_status = 'ERROR'
+          union
+          select q.sk, aq.error_message
+          from st_line_q q
+          join st_ack_q aq on aq.interface_id_ref = q.id
+          where aq.ack_status = 'ERROR'
+        ) ln on ln.sk = ek.sk
+      )
+      select v, ss, s, d, p, count(*)::int as n
+      from sk_err
+      group by 1, 2, 3, 4, 5
+    `)
+    onErrorRows(errRows)
+    log(`siteTransfer/errors: ${Date.now() - tErr} ms, rows=${errRows.length}`)
+  }
   log(`siteTransfer/total: ${Date.now() - t0} ms, rows=${rows.length}`)
   return rows
 }

@@ -15,9 +15,10 @@
  * }} opts
  */
 import { createScopedOkx } from './collect-okx.mjs'
+import { normalizeErrorSql } from './error-normalize.mjs'
 
 export async function collectPage2MatcGrRows(client, opts) {
-  const { scopePoSql, numRe, isSvc, greenSvc, zeroQtySql, dt, log = () => {} } = opts
+  const { scopePoSql, numRe, isSvc, greenSvc, zeroQtySql, dt, log = () => {}, onErrorRows } = opts
   const t0 = Date.now()
   const step = async (name, fn) => {
     const t = Date.now()
@@ -224,7 +225,7 @@ export async function collectPage2MatcGrRows(client, opts) {
       create index on gr_lines (sk, ba, po, li);
 
       create temp table gr_ack as
-      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
+      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status, a.error_message
       from oracle_fusion_intinv_005_ack a
       where a.interface_id_ref in (select id from gr_lines)
       order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc;
@@ -235,7 +236,8 @@ export async function collectPage2MatcGrRows(client, opts) {
       select distinct on (l.sk, l.ba, l.po, l.li)
         l.sk, l.ba, l.po, l.li, l.id, l.export_status,
         l.qty,
-        k.ack_status
+        k.ack_status,
+        k.error_message
       from gr_lines l
       left join gr_ack k on k.interface_id_ref = l.id
       order by l.sk, l.ba, l.po, l.li, l.id desc;
@@ -321,6 +323,39 @@ export async function collectPage2MatcGrRows(client, opts) {
       ) st
     ) x group by 1, 2, 3, 4
   `)
+  if (typeof onErrorRows === 'function') {
+    const tErr = Date.now()
+    const { rows: errRows } = await client.query(`
+      with sk_st as (
+        select f.sk, ven.v, f.d, sm.project_type::text p,
+          case
+            when g.sk is not null then
+              case when g.ok = g.lines and g.err = 0 then null
+                   when g.ok > 0 then 'Partial ACK'
+                   when g.err > 0 then 'ACK Error'
+                   else null end
+            else null
+          end ss
+        from gr_fa f
+        left join gr_g g on g.sk = f.sk
+        left join gr_vendor ven on ven.sk = f.sk
+        left join sitelist_mt sm on sm.system_key = f.sk
+      ),
+      sk_err as (
+        select distinct ss.sk, ss.v, ss.ss, ss.d, ss.p,
+          ${normalizeErrorSql('s.error_message')} as s
+        from sk_st ss
+        join gr_sent_line s on s.sk = ss.sk
+        where ss.ss is not null
+          and s.ack_status = 'ERROR'
+      )
+      select v, ss, s, d, p, count(*)::int n
+      from sk_err
+      group by 1, 2, 3, 4, 5
+    `)
+    onErrorRows(errRows)
+    log(`page2MatcGr/errors: ${Date.now() - tErr} ms, rows=${errRows.length}`)
+  }
   log(`page2MatcGr/total: ${Date.now() - t0} ms, rows=${rows.length}`)
   return rows
 }

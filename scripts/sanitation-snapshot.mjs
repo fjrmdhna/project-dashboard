@@ -28,6 +28,7 @@ import { collectPage2MatcGrRows } from './lib/collect-page2-matc-gr.mjs'
 import { collectPage2GiRows } from './lib/collect-page2-gi.mjs'
 import { collectFusionAllRows } from './lib/collect-fusion-all.mjs'
 import { collectPgSharedPipeline } from './lib/collect-pg-pipeline.mjs'
+import { normalizeErrorLabel } from './lib/error-normalize.mjs'
 import {
   ACCEPTED_SQL,
   FUNNEL_STATUS_PARTIAL,
@@ -2046,6 +2047,23 @@ function toRows(rows, { normalize = true } = {}) {
   })
 }
 
+function toErrorRows(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return []
+  const agg = new Map()
+  for (const r of rows) {
+    const v = r.v || UNKNOWN_VENDOR
+    const s = normalizeErrorLabel(r.s)
+    const ss = r.ss ? String(r.ss) : undefined
+    const d = r.d || r.dt || null
+    const p = r.p ? String(r.p) : UNKNOWN_PT
+    const key = `${v}\u0000${ss ?? ''}\u0000${s}\u0000${d}\u0000${p}`
+    const cur = agg.get(key) || { v, s, d, p, t: 'bad', n: 0, ...(ss ? { ss } : {}) }
+    cur.n += n(r.n)
+    agg.set(key, cur)
+  }
+  return [...agg.values()]
+}
+
 function hasTun0() {
   try { return execSync('ip -br addr show tun0', { stdio: ['ignore', 'pipe', 'ignore'] }).toString().includes('tun0') } catch { return false }
 }
@@ -2167,6 +2185,7 @@ async function main() {
                 dt: DT,
                 inPo: IN_PO,
                 log: VERBOSE ? (msg) => console.error(`[sanitation] ${msg}`) : undefined,
+                onErrorRows: (errRows) => { raw.siteTransferErrors = errRows },
               }),
               { timeoutMs },
             )
@@ -2180,6 +2199,7 @@ async function main() {
                 zeroQtySql: ZERO_QTY_SQL('p.quanty_mapping'),
                 dt: DT,
                 log: VERBOSE ? (msg) => console.error(`[sanitation] ${msg}`) : undefined,
+                onErrorRows: (errRows) => { raw.page2MatcGrErrors = errRows },
               }),
               { timeoutMs },
             )
@@ -2195,6 +2215,7 @@ async function main() {
                 funnelStatus: FUNNEL_STATUS,
                 dt: DT,
                 log: VERBOSE ? (msg) => console.error(`[sanitation] ${msg}`) : undefined,
+                onErrorRows: (errRows) => { raw.page2GiErrors = errRows },
               }),
               { timeoutMs },
             )
@@ -2207,6 +2228,7 @@ async function main() {
                 dt: DT,
                 funnelStatus: FUNNEL_STATUS,
                 log: VERBOSE ? (msg) => console.error(`[sanitation] ${msg}`) : undefined,
+                onErrorRows: (errRows) => { raw.fusionAllErrors = errRows },
               }),
               { timeoutMs },
             )
@@ -2218,6 +2240,7 @@ async function main() {
                 zeroQtySql: ZERO_QTY_SQL('p.quanty_mapping'),
                 dt: DT,
                 log: VERBOSE ? (msg) => console.error(`[sanitation] ${msg}`) : undefined,
+                onErrorRows: (errRows) => { raw.netgearMpsApprovedErrors = errRows },
               }),
               { timeoutMs },
             )
@@ -2371,6 +2394,13 @@ async function main() {
     netgearMpsApprovedAck: toRows(raw.netgearMpsApprovedAck),
     netgearTaggingMos: toRows(raw.netgearTaggingMos, { normalize: false }),
     netgearTaggingGreen: toRows(raw.netgearTaggingGreen),
+    // Error message breakdowns for ACK Error / Partial ACK drilldowns.
+    netgearMpsApprovedErrors: toErrorRows(raw.netgearMpsApprovedErrors),
+    page2MatcGrErrors: toErrorRows(raw.page2MatcGrErrors),
+    siteTransferErrors: toErrorRows(raw.siteTransferErrors),
+    page2GiErrors: toErrorRows(raw.page2GiErrors),
+    fusionGrErrors: toErrorRows((raw.fusionAllErrors || []).filter((r) => r.k === 'fusionGrErrors')),
+    fusionFaErrors: toErrorRows((raw.fusionAllErrors || []).filter((r) => r.k === 'fusionFaErrors')),
   }
 
   // Inherit modul kosong dari snapshot sebelumnya (query timeout DBX / SANITATION_ONLY).

@@ -3,8 +3,17 @@
 import { Suspense } from 'react'
 import { ModuleCard, fmt, type ModuleCardTone } from '@/components/sanitation/ModuleCard'
 import { SanitationShell } from '@/components/sanitation/SanitationShell'
-import { StatusBreakdown } from '@/components/sanitation/StatusBreakdown'
-import { aggregate, aggregateCombined, formatIdr, type ExtraFilters } from '@/lib/sanitation-report/aggregate'
+import {
+  StatusBreakdown,
+  type StatusDrilldown,
+} from '@/components/sanitation/StatusBreakdown'
+import {
+  aggregate,
+  aggregateCombined,
+  aggregateErrorDetails,
+  formatIdr,
+  type ExtraFilters,
+} from '@/lib/sanitation-report/aggregate'
 import { MPS_CARD_HINT } from '@/lib/sanitation-report/hints'
 import type { ModuleKey, Row, SanitationSnapshot } from '@/lib/sanitation-report/types'
 import { useSanitationReport } from '@/lib/sanitation-report/useSanitationReport'
@@ -326,8 +335,45 @@ function Section({
           const ofAmount = eligibleStatuses.reduce((sum, s) => sum + (s.amount ?? 0), 0)
           const sentAmount = fusionSent.amount
           const ofLabelBase = `of ${fmt(isAckCard || isSentCard ? (isAckCard ? sentCount : ofCount) : ofEligibleCount)}`
-          const ofLabel =
+  const ofLabel =
             showRp ? `${ofLabelBase} · ${formatIdr(ofAmount)}` : ofLabelBase
+          const errorRowsOf = (key: CardDef['key']): Row[] | undefined => {
+            if (key === 'netgearMpsApprovedAck') return snap.modules.netgearMpsApprovedErrors
+            if (key === 'page2MatcGr') return snap.modules.page2MatcGrErrors
+            if (key === 'siteTransfer') return snap.modules.siteTransferErrors
+            if (key === 'page2Gi') return snap.modules.page2GiErrors
+            if (key === 'fusionGr') return snap.modules.fusionGrErrors
+            if (key === 'fusionFa') return snap.modules.fusionFaErrors
+            return undefined
+          }
+          const cardErrorRows = errorRowsOf(c.key)
+          const statusDrilldowns: Record<string, StatusDrilldown> = {}
+          if (c.key === 'fusionGr') {
+            statusDrilldowns['Not Sent'] = {
+              title: 'GR Service · Not Sent reasons',
+              statuses: aggregate(snap.modules.fusionGrNotSent ?? [], vendorSet, range, extraFilters).statuses,
+              emptyHint: 'Awaiting snapshot refresh',
+            }
+          }
+          if (
+            c.key === 'netgearMpsApprovedAck' ||
+            c.key === 'page2MatcGr' ||
+            c.key === 'siteTransfer' ||
+            c.key === 'page2Gi' ||
+            c.key === 'fusionGr' ||
+            c.key === 'fusionFa'
+          ) {
+            for (const errStatus of ['ACK Error', 'Partial ACK'] as const) {
+              if (statuses.some((s) => s.label === errStatus)) {
+                statusDrilldowns[errStatus] = {
+                  title: `${c.title} · ${errStatus}`,
+                  statuses: aggregateErrorDetails(cardErrorRows, errStatus, vendorSet, range, extraFilters),
+                  emptyHint: 'Awaiting snapshot refresh (error details)',
+                  allowCopy: true,
+                }
+              }
+            }
+          }
           return (
             <ModuleCard
               key={c.key}
@@ -365,17 +411,7 @@ function Section({
                       ? BLOCKED_PREFIX
                       : sentAnomalyPrefix
                 }
-                statusDrilldowns={
-                  c.key === 'fusionGr'
-                    ? {
-                        'Not Sent': {
-                          title: 'GR Service · Not Sent reasons',
-                          statuses: aggregate(snap.modules.fusionGrNotSent ?? [], vendorSet, range, extraFilters).statuses,
-                          emptyHint: 'Awaiting snapshot refresh',
-                        },
-                      }
-                    : undefined
-                }
+                statusDrilldowns={Object.keys(statusDrilldowns).length > 0 ? statusDrilldowns : undefined}
               />
             </ModuleCard>
           )

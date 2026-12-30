@@ -13,9 +13,10 @@
  * }} opts
  */
 import { createScopedOkx } from './collect-okx.mjs'
+import { normalizeErrorSql } from './error-normalize.mjs'
 
 export async function collectNetgearMpsApprovedRows(client, opts) {
-  const { scopePoSql, numRe, zeroQtySql, dt, log = () => {} } = opts
+  const { scopePoSql, numRe, zeroQtySql, dt, log = () => {}, onErrorRows } = opts
   const t0 = Date.now()
   const step = async (name, fn) => {
     const t = Date.now()
@@ -105,7 +106,7 @@ export async function collectNetgearMpsApprovedRows(client, opts) {
     await client.query(`
       create temp table ng_hit as
       select r.system_key sk, r.transaction_id, r.po, r.material_line_item li,
-        r.ack_status, r.upload_log_id, r.superseded_at, r.exported_at, r.id
+        r.ack_status, r.ack_reason, r.upload_log_id, r.superseded_at, r.exported_at, r.id
       from ng_line l
       join netgear_mps_approved_rows r
         on r.transaction_id = l.transaction_id
@@ -117,7 +118,7 @@ export async function collectNetgearMpsApprovedRows(client, opts) {
       create temp table ng_latest_one as
       select distinct on (h.sk, h.transaction_id, h.po, h.li)
         h.sk, h.transaction_id, h.po, h.li,
-        h.ack_status, h.upload_log_id, h.superseded_at,
+        h.ack_status, h.ack_reason, h.upload_log_id, h.superseded_at, h.id as row_id,
         (coalesce(u.file_name, '') ilike 'backfill%') as is_backfill
       from ng_hit h
       left join netgear_upload_logs u on u.id = h.upload_log_id
@@ -127,7 +128,7 @@ export async function collectNetgearMpsApprovedRows(client, opts) {
       -- Keep one latest row per current MPS line, including duplicate line keys.
       create temp table ng_latest as
       select l.sk, l.transaction_id, l.po, l.li,
-        o.ack_status, o.upload_log_id, o.superseded_at, o.is_backfill
+        o.ack_status, o.ack_reason, o.upload_log_id, o.superseded_at, o.is_backfill, o.row_id
       from ng_line l
       join ng_latest_one o
         on o.sk = l.sk
@@ -202,6 +203,63 @@ export async function collectNetgearMpsApprovedRows(client, opts) {
     ) st
     group by 1, 2, 3, 4
   `)
+  if (typeof onErrorRows === 'function') {
+    const tErr = Date.now()
+    const { rows: errRows } = await client.query(`
+      with line_st as (
+        select l.sk,
+          (l.status_id = 7 or s.sk is not null or e.sk is not null) as eligible,
+          (s.sk is not null and not s.is_backfill) as sent,
+          (s.sk is not null and s.is_backfill) as backfill,
+          lower(coalesce(s.ack_status, e.ack_status, '')) as ack,
+          (e.sk is not null and lower(coalesce(e.ack_status, '')) in ('false', 'f', '0', 'error')) as last_err,
+          coalesce(s.ack_reason, e.ack_reason) as ack_reason
+        from ng_line l
+        left join ng_standing s
+          on s.sk = l.sk and s.transaction_id = l.transaction_id and s.po = l.po and s.li = l.li
+        left join ng_latest e
+          on e.sk = l.sk and e.transaction_id = l.transaction_id and e.po = l.po and e.li = l.li
+      ),
+      agg as (
+        select sk,
+          count(*) filter (where eligible) elig,
+          count(*) filter (where eligible and sent) sent,
+          count(*) filter (where eligible and sent and ack in ('true', 't', '1', 'success')) ok,
+          count(*) filter (where eligible and (last_err or ack in ('false', 'f', '0', 'error'))) err
+        from line_st
+        group by sk
+      ),
+      sk_st as (
+        select f.sk, f.v, f.d, sm.project_type::text p,
+          case
+            when coalesce(a.elig, 0) = 0 then null
+            when a.sent = a.elig and a.err > 0 and a.ok > 0 then 'Partial ACK'
+            when a.sent = a.elig and a.err > 0 then 'ACK Error'
+            when a.sent = a.elig then null
+            when a.sent > 0 then null
+            when a.err > 0 then 'ACK Error'
+            else null
+          end ss
+        from ng_fa f
+        left join agg a on a.sk = f.sk
+        left join sitelist_mt sm on sm.system_key = f.sk
+      ),
+      sk_err as (
+        select distinct ss.sk, ss.v, ss.ss, ss.d, ss.p,
+          ${normalizeErrorSql('ls.ack_reason')} as s
+        from sk_st ss
+        join line_st ls on ls.sk = ss.sk
+        where ss.ss is not null
+          and ls.eligible
+          and (ls.last_err or ls.ack in ('false', 'f', '0', 'error'))
+      )
+      select v, ss, s, d, p, count(*)::int n
+      from sk_err
+      group by 1, 2, 3, 4, 5
+    `)
+    onErrorRows(errRows)
+    log(`netgearMpsApproved/errors: ${Date.now() - tErr} ms, rows=${errRows.length}`)
+  }
   log(`netgearMpsApproved/total: ${Date.now() - t0} ms, rows=${rows.length}`)
   return rows
 }

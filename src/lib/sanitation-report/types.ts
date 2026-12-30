@@ -14,6 +14,8 @@ export type Row = {
   ao?: number
   /** Partial ACK: Rp of sent lines whose latest ACK is not SUCCESS. */
   au?: number
+  /** Source status for error detail rows (e.g. 'ACK Error' or 'Partial ACK'). */
+  ss?: string
 }
 
 export type ModuleKey =
@@ -79,6 +81,13 @@ export type SanitationSnapshot = {
     netgearMpsApprovedAck?: Row[]
     netgearTaggingMos?: Row[]
     netgearTaggingGreen?: Row[]
+    /** Error message breakdowns (optional until snapshot refresh includes them). */
+    netgearMpsApprovedErrors?: Row[]
+    page2MatcGrErrors?: Row[]
+    siteTransferErrors?: Row[]
+    page2GiErrors?: Row[]
+    fusionGrErrors?: Row[]
+    fusionFaErrors?: Row[]
   }
 }
 

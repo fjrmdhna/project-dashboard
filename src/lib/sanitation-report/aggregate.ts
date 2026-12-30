@@ -79,6 +79,23 @@ export function aggregateCombined(
   return aggregate(rowSets.flatMap((rows) => rows ?? []), vendors, range, extra)
 }
 
+/**
+ * Filter error detail rows by parent status (`ss`, e.g. 'ACK Error' or 'Partial ACK')
+ * and aggregate them with the active vendor/date/year/projectType filters.
+ * Falls back to all rows if the snapshot rows do not carry `ss`.
+ */
+export function aggregateErrorDetails(
+  rows: readonly Row[] | undefined,
+  sourceStatus: string,
+  vendors: ReadonlySet<string>,
+  range: DateRange = {},
+  extra?: ExtraFilters,
+): StatusItem[] {
+  if (!rows || rows.length === 0) return []
+  const scoped = rows.filter((r) => !r.ss || r.ss === sourceStatus)
+  return aggregate(scoped, vendors, range, extra).statuses
+}
+
 export function sumCount(
   rows: Row[],
   vendors: ReadonlySet<string>,

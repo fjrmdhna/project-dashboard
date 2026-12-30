@@ -15,8 +15,10 @@
  *   log?: (msg: string) => void,
  * }} opts
  */
+import { normalizeErrorSql } from './error-normalize.mjs'
+
 export async function collectPage2GiRows(client, opts) {
-  const { scopePoSql, numRe, isSvc, zeroQtySql, qtySql, acceptedSql, funnelStatus, dt, log = () => {} } = opts
+  const { scopePoSql, numRe, isSvc, zeroQtySql, qtySql, acceptedSql, funnelStatus, dt, log = () => {}, onErrorRows } = opts
   const t0 = Date.now()
   const step = async (name, fn) => {
     const t = Date.now()
@@ -253,11 +255,12 @@ export async function collectPage2GiRows(client, opts) {
           when m.qty is not null and i.quantity_gi::numeric > m.qty then m.qty
           when i.quantity_gi::text ~ ${numRe} then i.quantity_gi::numeric
         end qty,
-        k.ack_status
+        k.ack_status,
+        k.error_message
       from oracle_fusion_intinv_006_interface i
       left join gi_map m on m.sk = i.system_key and m.po = i.po and m.li = i.material_line_item
       left join (
-        select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
+        select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status, a.error_message
         from oracle_fusion_intinv_006_ack a
         where a.interface_id_ref in (
           select id from oracle_fusion_intinv_006_interface
@@ -331,6 +334,35 @@ export async function collectPage2GiRows(client, opts) {
       ) st
     ) x group by 1, 2, 3, 4
   `)
+  if (typeof onErrorRows === 'function') {
+    const tErr = Date.now()
+    const { rows: errRows } = await client.query(`
+      with sk_st as (
+        select a.sk, ven.v, a.d, sm.project_type::text p,
+          case
+            when g.sk is not null then ${funnelStatus}
+            else null
+          end ss
+        from gi_acc a
+        left join gi_g g on g.sk = a.sk
+        left join gi_vendor ven on ven.sk = a.sk
+        left join sitelist_mt sm on sm.system_key = a.sk
+      ),
+      sk_err as (
+        select distinct ss.sk, ss.v, ss.ss, ss.d, ss.p,
+          ${normalizeErrorSql('i.error_message')} as s
+        from sk_st ss
+        join gi_iface i on i.sk = ss.sk
+        where ss.ss in ('ACK Error', 'Partial ACK')
+          and i.ack_status = 'ERROR'
+      )
+      select v, ss, s, d, p, count(*)::int n
+      from sk_err
+      group by 1, 2, 3, 4, 5
+    `)
+    onErrorRows(errRows)
+    log(`page2Gi/errors: ${Date.now() - tErr} ms, rows=${errRows.length}`)
+  }
   log(`page2Gi/total: ${Date.now() - t0} ms, rows=${rows.length}`)
   return rows
 }

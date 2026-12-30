@@ -33,6 +33,7 @@ import { prepareFusionLineValues } from './fusion-line-values.mjs'
 import { prepareMasterTrackerJson } from './mt-json-cache.mjs'
 import { collectCacAll } from './collect-cac-all.mjs'
 import { importCacTables, runCacInParallel } from './cac-parallel.mjs'
+import { normalizeErrorSql } from './error-normalize.mjs'
 
 export async function collectPgSharedPipeline(client, opts) {
   const {
@@ -844,11 +845,11 @@ export async function collectPgSharedPipeline(client, opts) {
       fa_all as materialized (
         select id, sk from fl_fa_owned),
       gr_ack as materialized (
-        select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
+        select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status, a.error_message
         from oracle_fusion_intinv_005_ack a where a.interface_id_ref in (select id from gr_all)
         order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc),
       fa_ack as materialized (
-        select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
+        select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status, a.error_message
         from oracle_fusion_intppm_002_ack a where a.interface_id_ref in (select id from fa_all)
         order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc),
       g_gr as materialized (
@@ -963,7 +964,7 @@ export async function collectPgSharedPipeline(client, opts) {
         from ns
         left join ns_line l on l.sk = ns.sk
         left join ns_mps_fa mf on mf.sk = ns.sk)
-      select 'fusionGr' k, v, s, d, p, count(*) n, coalesce(sum(a), 0)::bigint a,
+      select 'fusionGr' k, v, s, d, p, null::text ss, count(*) n, coalesce(sum(a), 0)::bigint a,
         coalesce(sum(ao), 0)::bigint ao, coalesce(sum(au), 0)::bigint au
       from (
         select u.v, u.d, u.p,
@@ -980,7 +981,7 @@ export async function collectPgSharedPipeline(client, opts) {
         left join gr_ready r on r.sk = u.sk
         left join g_gr g on g.sk = u.sk
         cross join lateral (select coalesce(r.block, ${funnelStatus}) s) st) x group by 2,3,4,5
-      union all select 'fusionFa' k, v, s, d, p, count(*) n, coalesce(sum(a), 0)::bigint a,
+      union all select 'fusionFa' k, v, s, d, p, null::text ss, count(*) n, coalesce(sum(a), 0)::bigint a,
         coalesce(sum(ao), 0)::bigint ao, coalesce(sum(au), 0)::bigint au
       from (
         select u.v, u.d, u.p,
@@ -997,12 +998,35 @@ export async function collectPgSharedPipeline(client, opts) {
         left join fa_ready r on r.sk = u.sk
         left join g_fa g on g.sk = u.sk
         cross join lateral (select coalesce(r.block, ${funnelStatus}) s) st) y group by 2,3,4,5
-      union all select 'fusionGrNotSent' k, v, s, d, p, count(*) n, coalesce(sum(a), 0)::bigint a,
+      union all select 'fusionGrNotSent' k, v, s, d, p, null::text ss, count(*) n, coalesce(sum(a), 0)::bigint a,
         0::bigint ao, 0::bigint au
       from (
         select v, s, d, p, a from ns_reason) z group by 2,3,4,5
+      union all select 'fusionGrErrors' k, v, s, d, p, ss, count(*) n, 0::bigint a,
+        0::bigint ao, 0::bigint au
+      from (
+        select distinct u.sk, u.v, (${funnelStatus}) ss, u.d, u.p,
+          ${normalizeErrorSql('ak.error_message')} s
+        from u
+        join g_gr g on g.sk = u.sk
+        join gr_all ga on ga.sk = u.sk
+        join gr_ack ak on ak.interface_id_ref = ga.id
+        where (${funnelStatus}) in ('ACK Error', 'Partial ACK')
+          and ak.ack_status = 'ERROR') ge group by 2,3,4,5,6
+      union all select 'fusionFaErrors' k, v, s, d, p, ss, count(*) n, 0::bigint a,
+        0::bigint ao, 0::bigint au
+      from (
+        select distinct u.sk, u.v, (${funnelStatus}) ss, u.d, u.p,
+          ${normalizeErrorSql('ak.error_message')} s
+        from u
+        join g_fa g on g.sk = u.sk
+        join fa_all fa on fa.sk = u.sk
+        join fa_ack ak on ak.interface_id_ref = fa.id
+        where (${funnelStatus}) in ('ACK Error', 'Partial ACK')
+          and ak.ack_status = 'ERROR') fe group by 2,3,4,5,6
     `)
-    return rows
+    raw.fusionAllErrors = rows.filter((r) => r.k === 'fusionGrErrors' || r.k === 'fusionFaErrors')
+    return rows.filter((r) => r.k !== 'fusionGrErrors' && r.k !== 'fusionFaErrors')
   })
 
   // 8. Netgear runs in parallel via heavyJobs in sanitation-snapshot.mjs so it does not add to Track 1 wall-clock time.

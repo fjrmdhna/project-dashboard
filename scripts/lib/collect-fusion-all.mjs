@@ -15,9 +15,10 @@
  */
 import { createScopedOkx } from './collect-okx.mjs'
 import { prepareFusionLineValues } from './fusion-line-values.mjs'
+import { normalizeErrorSql } from './error-normalize.mjs'
 
 export async function collectFusionAllRows(client, opts) {
-  const { scopePoSql, numRe, isSvc, dt, funnelStatus, log = () => {} } = opts
+  const { scopePoSql, numRe, isSvc, dt, funnelStatus, log = () => {}, onErrorRows } = opts
   const t0 = Date.now()
   const step = async (name, fn) => {
     const t = Date.now()
@@ -42,6 +43,8 @@ export async function collectFusionAllRows(client, opts) {
       drop table if exists fx_fa_all;
       drop table if exists fx_g_gr;
       drop table if exists fx_g_fa;
+      drop table if exists fx_gr_ack;
+      drop table if exists fx_fa_ack;
 
       create temp table fx_scope_po as
       select po from (${scopePoSql}) s(po);
@@ -426,31 +429,35 @@ export async function collectFusionAllRows(client, opts) {
       faAll: 'fx_fa_all',
     })
     await client.query(`
+      create temp table fx_gr_ack as
+      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status, a.error_message
+      from oracle_fusion_intinv_005_ack a
+      where a.interface_id_ref in (select id from fl_gr_owned)
+      order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc;
+      create index on fx_gr_ack (interface_id_ref);
+
       create temp table fx_g_gr as
       select f.sk, count(distinct f.id) lines,
         count(distinct f.id) filter (where k.ack_status = 'ERROR') err,
         count(distinct f.id) filter (where k.ack_status = 'SUCCESS') ok
       from fl_gr_owned f
-      left join (
-        select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
-        from oracle_fusion_intinv_005_ack a
-        where a.interface_id_ref in (select id from fl_gr_owned)
-        order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc
-      ) k on k.interface_id_ref = f.id
+      left join fx_gr_ack k on k.interface_id_ref = f.id
       group by f.sk;
       create index on fx_g_gr (sk);
+
+      create temp table fx_fa_ack as
+      select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status, a.error_message
+      from oracle_fusion_intppm_002_ack a
+      where a.interface_id_ref in (select id from fl_fa_owned)
+      order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc;
+      create index on fx_fa_ack (interface_id_ref);
 
       create temp table fx_g_fa as
       select f.sk, count(distinct f.id) lines,
         count(distinct f.id) filter (where k.ack_status = 'ERROR') err,
         count(distinct f.id) filter (where k.ack_status = 'SUCCESS') ok
       from fl_fa_owned f
-      left join (
-        select distinct on (a.interface_id_ref) a.interface_id_ref, a.ack_status
-        from oracle_fusion_intppm_002_ack a
-        where a.interface_id_ref in (select id from fl_fa_owned)
-        order by a.interface_id_ref, a.processing_date desc nulls last, a.id desc
-      ) k on k.interface_id_ref = f.id
+      left join fx_fa_ack k on k.interface_id_ref = f.id
       group by f.sk;
       create index on fx_g_fa (sk);
     `)
@@ -599,6 +606,49 @@ export async function collectFusionAllRows(client, opts) {
       select v, s, d, p, a from ns_reason
     ) z group by 2, 3, 4, 5
   `)
+  if (typeof onErrorRows === 'function') {
+    const tErr = Date.now()
+    const { rows: grErrRows } = await client.query(`
+      with gr_err_keys as (
+        select u.sk, u.v, u.d, u.p, (${funnelStatus}) as ss
+        from fx_u u
+        join fx_g_gr g on g.sk = u.sk
+        where (${funnelStatus}) in ('ACK Error', 'Partial ACK')
+      ),
+      sk_err as (
+        select distinct ek.sk, ek.v, ek.ss, ek.d, ek.p,
+          ${normalizeErrorSql('la.error_message')} as s
+        from gr_err_keys ek
+        join fl_gr_owned f on f.sk = ek.sk
+        join fx_gr_ack la on la.interface_id_ref = f.id
+        where la.ack_status = 'ERROR'
+      )
+      select 'fusionGrErrors' as k, v, ss, s, d, p, count(*)::int as n
+      from sk_err
+      group by 2, 3, 4, 5, 6
+    `)
+    const { rows: faErrRows } = await client.query(`
+      with fa_err_keys as (
+        select u.sk, u.v, u.d, u.p, (${funnelStatus}) as ss
+        from fx_u u
+        join fx_g_fa g on g.sk = u.sk
+        where (${funnelStatus}) in ('ACK Error', 'Partial ACK')
+      ),
+      sk_err as (
+        select distinct ek.sk, ek.v, ek.ss, ek.d, ek.p,
+          ${normalizeErrorSql('la.error_message')} as s
+        from fa_err_keys ek
+        join fl_fa_owned f on f.sk = ek.sk
+        join fx_fa_ack la on la.interface_id_ref = f.id
+        where la.ack_status = 'ERROR'
+      )
+      select 'fusionFaErrors' as k, v, ss, s, d, p, count(*)::int as n
+      from sk_err
+      group by 2, 3, 4, 5, 6
+    `)
+    onErrorRows([...grErrRows, ...faErrRows])
+    log(`fusionAll/errors: ${Date.now() - tErr} ms, gr=${grErrRows.length}, fa=${faErrRows.length}`)
+  }
   log(`fusionAll/total: ${Date.now() - t0} ms, rows=${rows.length}`)
   return rows
 }

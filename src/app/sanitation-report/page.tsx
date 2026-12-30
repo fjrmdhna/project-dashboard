@@ -4,10 +4,11 @@ import { Suspense, type ReactNode } from 'react'
 import { PatpFusionMini } from '@/components/sanitation/GrPipeline'
 import { ModuleCard, fmt, type ModuleCardTone } from '@/components/sanitation/ModuleCard'
 import { SanitationShell } from '@/components/sanitation/SanitationShell'
-import { StatusBreakdown } from '@/components/sanitation/StatusBreakdown'
+import { StatusBreakdown, type StatusDrilldown } from '@/components/sanitation/StatusBreakdown'
 import {
   aggregate,
   aggregateCombined,
+  aggregateErrorDetails,
   formatIdr,
   modulesWithTransactions,
   sumCount,
@@ -251,6 +252,27 @@ function Report() {
                     title={c.title}
                     tall={c.key === 'patp' || c.key === 'cac' ? 'compact' : false}
                     anomalyPrefix={c.key === 'siteTransfer' ? 'Blocked' : undefined}
+                    statusDrilldowns={
+                      c.key === 'siteTransfer'
+                        ? (['ACK Error', 'Partial ACK'] as const).reduce<Record<string, StatusDrilldown>>((acc, errStatus) => {
+                            if (cardStatuses.some((s) => s.label === errStatus)) {
+                              acc[errStatus] = {
+                                title: `${c.title} · ${errStatus}`,
+                                statuses: aggregateErrorDetails(
+                                  snap.modules.siteTransferErrors,
+                                  errStatus,
+                                  vendorSet,
+                                  range,
+                                  extraFilters,
+                                ),
+                                emptyHint: 'Awaiting snapshot refresh (error details)',
+                                allowCopy: true,
+                              }
+                            }
+                            return acc
+                          }, {})
+                        : undefined
+                    }
                   />
                 </ModuleCard>
               )

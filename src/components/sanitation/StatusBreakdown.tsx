@@ -11,6 +11,8 @@ export type StatusDrilldown = {
   statuses: StatusItem[]
   /** Shown when statuses is empty (e.g. old snapshot). */
   emptyHint?: string
+  /** Show copy button on each row (useful for error messages). */
+  allowCopy?: boolean
 }
 
 /** Prefiks panjang dipotong di UI; label penuh tetap di tooltip. */
@@ -43,6 +45,7 @@ function Row({
   showAmountCol,
   onClick,
   wrapLabel = false,
+  allowCopy = false,
 }: {
   s: StatusItem
   total: number
@@ -52,7 +55,19 @@ function Row({
   onClick?: () => void
   /** All-statuses panel: tampilkan label penuh. */
   wrapLabel?: boolean
+  /** Show a copy-to-clipboard button (used in error drilldowns). */
+  allowCopy?: boolean
 }) {
+  const [copied, setCopied] = useState(false)
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(s.label)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch {
+      // Clipboard API may be unavailable in insecure contexts.
+    }
+  }
   const shown = shortStatusLabel(s.label)
   const body = (
     <>
@@ -70,6 +85,17 @@ function Row({
       </span>
       <span className="w-12 shrink-0 text-right font-bold tabular-nums text-slate-900">{fmt(s.count)}</span>
       <span className="w-8 shrink-0 text-right tabular-nums text-slate-500">{pct(s.count, total)}</span>
+      {allowCopy && (
+        <button
+          type="button"
+          onClick={handleCopy}
+          aria-label={copied ? 'Copied' : `Copy error message: ${s.label}`}
+          title={copied ? 'Copied!' : 'Copy full message'}
+          className="shrink-0 rounded px-1 py-0.5 text-[9px] font-semibold text-slate-500 hover:bg-slate-100 hover:text-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-600"
+        >
+          {copied ? '✓' : 'Copy'}
+        </button>
+      )}
       {showAmountCol && (
         <span
           className="w-[4.5rem] shrink-0 truncate text-right tabular-nums text-slate-600"
@@ -208,6 +234,7 @@ export function StatusBreakdown({
 }) {
   const [open, setOpen] = useState(false)
   const [drillLabel, setDrillLabel] = useState<string | null>(null)
+  const [drillQuery, setDrillQuery] = useState('')
   const [hostEl, setHostEl] = useState<HTMLElement | null>(null)
   const id = useId()
   const cardHost = useModuleCardHost()
@@ -216,6 +243,10 @@ export function StatusBreakdown({
   useEffect(() => {
     setHostEl(cardHost?.current ?? null)
   }, [cardHost, open, drillLabel])
+
+  useEffect(() => {
+    setDrillQuery('')
+  }, [drillLabel])
 
   useEffect(() => {
     if (!open && !drillLabel) return
@@ -244,6 +275,12 @@ export function StatusBreakdown({
   const anomalyTotal = anomalies.reduce((sum, s) => sum + s.count, 0)
   const drillTotal = drill?.statuses.reduce((sum, s) => sum + s.count, 0) ?? 0
   const drillShowAmount = drill?.statuses.some((s) => s.amount !== undefined) ?? false
+  const drillQueryNorm = drillQuery.trim().toLowerCase()
+  const drillFiltered = drill
+    ? drillQueryNorm
+      ? drill.statuses.filter((s) => s.label.toLowerCase().includes(drillQueryNorm))
+      : drill.statuses
+    : []
 
   const cardPanel = (opts: {
     panelId?: string
@@ -322,25 +359,42 @@ export function StatusBreakdown({
   const drillPanel =
     drill &&
     cardPanel({
-      panelTitle: drill.title,
+      panelTitle: drill.statuses.length > 0 ? `${drill.title} (${fmt(drillTotal)})` : drill.title,
       onClose: () => setDrillLabel(null),
       zClass: 'z-30',
       body:
         drill.statuses.length === 0 ? (
           <p className="text-[10px] text-slate-500">{drill.emptyHint || 'No breakdown available.'}</p>
         ) : (
-          <ul className="space-y-1">
-            {drill.statuses.map((s) => (
-              <Row
-                key={s.label}
-                s={s}
-                total={drillTotal || s.count}
-                showAmountCol={drillShowAmount}
-                wrapLabel
-                className="flex"
+          <div className="flex flex-col gap-1.5">
+            {drill.statuses.length > 4 && (
+              <input
+                type="search"
+                value={drillQuery}
+                onChange={(e) => setDrillQuery(e.target.value)}
+                placeholder="Filter error message…"
+                aria-label="Filter error message"
+                className="w-full rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] text-slate-800 placeholder:text-slate-400 focus:border-teal-600 focus:bg-white focus:outline-none"
               />
-            ))}
-          </ul>
+            )}
+            {drillFiltered.length === 0 ? (
+              <p className="text-[10px] text-slate-500">No messages match &ldquo;{drillQuery}&rdquo;.</p>
+            ) : (
+              <ul className="space-y-1">
+                {drillFiltered.map((s) => (
+                  <Row
+                    key={s.label}
+                    s={s}
+                    total={drillTotal || s.count}
+                    showAmountCol={drillShowAmount}
+                    wrapLabel
+                    allowCopy={drill.allowCopy}
+                    className="flex"
+                  />
+                ))}
+              </ul>
+            )}
+          </div>
         ),
     })
 
